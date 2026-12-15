@@ -1,6 +1,6 @@
 # Account cookbook
 
-Use these recipes to add browser authentication to a Go app. Each app runs the same Go packages against **its own** database and cookies. For a shared identity across several products, connect them to the same OIDC provider. Installing this library does not create a central identity service.
+These recipes show how to combine authkit packages for browser login, sessions and access control. Each Go app manages its own database and cookies. For a shared identity across several products, connect them to the same OIDC provider.
 
 [Run the demo](../../examples/accounts) · [Passwords and email](passwords.md) · [Sessions and permissions](access.md) · [Production checklist](operations.md)
 
@@ -26,7 +26,7 @@ Open the invitation in the private mail directory printed at startup. Set a pass
 
 ## Mount the account service
 
-First include [account/schema.sql](../../account/schema.sql) in your app's migration process. It creates `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. The library exports the same SQL as `account.Schema`. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
+First include [account/schema.sql](../../account/schema.sql) in your app's migration process. It creates `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. The `account` package exports the same SQL as `account.Schema`. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
 
 This complete setup accepts a mail transport so tests can supply an inbox and deployments can use [SMTP](passwords.md#connect-an-smtp-relay).
 

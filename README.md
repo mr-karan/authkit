@@ -5,18 +5,21 @@
 [![Go 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8)](go.mod)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Browser authentication for Go web apps.** Use the independent OpenID Connect packages with your own users and sessions, or add the optional SQL-backed account service for password login, email invitations, password recovery, sessions and app-wide roles.
+**authkit is a modular authentication toolkit for Go web apps.**
+
+Use OpenID Connect with your own user store and sessions, or start with built-in accounts for password login, email invitations, password recovery and role-based access control. Everything runs inside your application.
 
 [Quickstart](#quickstart) · [Account cookbook](docs/cookbook) · [OIDC guide](docs/integration.md) · [Storage](docs/storage.md) · [Testing](docs/testing.md) · [CLI and API access](docs/cli.md)
 
 ## Choose a path
 
-Authkit runs inside your Go application. Each app controls its own database and cookies.
+**Pick the pieces you need. Keep control of your application.**
 
-| Path | Packages | When to use it |
+| What you need | Packages | How it works |
 | --- | --- | --- |
 | **Independent OIDC** | [`login`](login), [`loginhttp`](loginhttp), [`attempt`](attempt) | Keep your existing users, sessions and permissions. Authkit verifies the browser callback and returns a verified identity to your code. |
-| **Optional SQL accounts** | [`account`](account), [`accountmail`](accountmail) | Start a new app with Argon2id passwords, invitation and reset emails, browser sessions and global roles on SQLite or PostgreSQL, optionally paired with OIDC. |
+| **SQL-backed accounts** | [`account`](account), [`accountmail`](accountmail) | Use SQLite or PostgreSQL for accounts, Argon2id password hashes, browser sessions and app-wide roles. Plug in your own mailer or use the SMTP adapter. |
+| **Both login methods** | [`loginhttp`](loginhttp), [`account`](account) | [Connect OIDC to accounts](docs/cookbook/README.md#add-oidc-to-the-same-application) for shared session and permission checks. Each account uses one login method. |
 
 The OIDC packages never import `account`, `accountmail`, SQL drivers or session managers.
 

@@ -1,0 +1,152 @@
+// Command accounts runs a disposable, loopback-only password and OIDC demo.
+// It never contacts an SMTP relay. Open the temporary mail directory locally.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"time"
+
+	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/attempt"
+	"github.com/mr-karan/authkit/login"
+	"github.com/mr-karan/authkit/loginhttp"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	addr   = "127.0.0.1:8090"
+	origin = "http://" + addr
+)
+
+type mailbox string
+
+func (m mailbox) Send(ctx context.Context, msg account.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(string(m), "mail-*.txt")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "To: %s\nSubject: %s\n\n%s\n", msg.To, msg.Subject, msg.Body)
+	return errors.Join(err, f.Close())
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	inbox, err := os.MkdirTemp("", "authkit-demo-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(inbox)
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	// Only this disposable demo database is initialized by the program.
+	if _, err = db.ExecContext(ctx, account.Schema); err != nil {
+		return err
+	}
+
+	accounts, err := account.New(account.Config{
+		DB: db, Origin: origin, CookieName: "demo", Development: true,
+		Mailer: mailbox(inbox),
+		Roles: map[string][]string{
+			"member": {"reports.read"},
+			"admin":  {"reports.read", "accounts.invite.member"},
+		},
+		OnError: func(err error) { log.Print(err) },
+	})
+	if err != nil {
+		return err
+	}
+	defer accounts.Close()
+	if err := accounts.Invite(ctx, "admin", "admin@example.org", "admin"); err != nil {
+		return err
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/auth/", accounts.Routes())
+	mux.Handle("/invite-member", accounts.InviteHandler("member"))
+	mux.Handle("GET /reports", accounts.Require("reports.read", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := account.Current(r)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "Reports for %s (%s)\n", u.Username, u.Role)
+	})))
+	useOIDC := os.Getenv("OIDC_ISSUER") != ""
+	if useOIDC {
+		if err := registerOIDC(ctx, mux, accounts); err != nil {
+			return err
+		}
+	}
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<title>Accounts</title><h1>Accounts</h1>
+        <p><a href="/auth/login">Sign in with a password</a></p>
+        <p><a href="/reports">View reports</a></p>
+        <p><a href="/invite-member">Invite a member</a></p>
+        <p><a href="/auth/change">Change password</a></p>
+        <form method="post" action="/auth/logout"><button>Sign out</button></form>`)
+		if useOIDC {
+			fmt.Fprint(w, `<p><a href="/sso">Use SSO</a></p>`)
+		}
+	})
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Printf("Open %s and find the admin invitation in %s", origin, inbox)
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdown)
+	}
+}
+
+func registerOIDC(ctx context.Context, mux *http.ServeMux, accounts *account.Service) error {
+	issuer := os.Getenv("OIDC_ISSUER")
+	id := login.ExternalID{Issuer: issuer, Subject: os.Getenv("OIDC_SUBJECT")}
+	if err := accounts.ProvisionOIDC(ctx, "colleague", "colleague@example.org", "member", id); err != nil {
+		return err
+	}
+	store, err := attempt.NewMemory(128)
+	if err != nil {
+		return err
+	}
+	client, err := login.New(ctx, login.Config{
+		CookiePrefix: "demo", AllowLoopbackHTTP: true,
+		Providers: []login.Provider{{
+			Key: "work", Issuer: issuer, ClientID: os.Getenv("OIDC_CLIENT_ID"),
+			CallbackURL: origin + "/callback", Auth: login.PublicClient(),
+			ReturnPrefix: "/reports", Fallback: "/reports",
+		}},
+	}, store)
+	if err != nil {
+		return err
+	}
+	start, finish, err := loginhttp.New(client).Handlers("work", accounts.SignInOIDC,
+		func(w http.ResponseWriter, r *http.Request, err error) { http.Error(w, "Sign-in failed", 403) })
+	if err != nil {
+		return err
+	}
+	mux.HandleFunc("GET /sso", start)
+	mux.HandleFunc("GET /callback", finish)
+	return nil
+}

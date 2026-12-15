@@ -1,6 +1,6 @@
 # Contributing to authkit
 
-Start with the [integration guide](docs/integration.md) and [example app](examples/web). For a new helper, include a short example of the call site it simplifies and what happens on failure. Keep admission and authorization decisions visible in application code.
+Start with the [account cookbook](docs/cookbook), [OIDC integration guide](docs/integration.md) and [examples](examples). For a new helper, include a short example of the call site it simplifies and what happens on failure. Keep admission and authorization decisions visible in application code.
 
 ## Local checks
 
@@ -18,13 +18,13 @@ The format and tidy checks should print no changes. Tests use local TLS servers,
 
 ## PostgreSQL tests
 
-Set `AUTHKIT_TEST_POSTGRES` to a **disposable test database**. The test user needs permission to create schemas. The test creates a randomly named schema, opens two independent connection pools and drops that schema during cleanup. Never point the suite at application data.
+Set `AUTHKIT_TEST_POSTGRES` to a **disposable test database**. The test user needs permission to create schemas. Each SQL suite creates a randomly named schema and drops it during cleanup. The attempt tests use two independent connection pools. Never point the suite at application data.
 
 ```sh
-go test -race -count=1 -v -run TestStores ./attempt
+go test -race -count=1 -v -run 'TestStores|TestLifecycle' ./attempt ./account
 ```
 
-Without the variable, only the PostgreSQL subtest skips. [CI](.github/workflows/test.yml) supplies a temporary PostgreSQL service on both supported Go versions.
+Without the variable, the PostgreSQL subtests skip. [CI](.github/workflows/test.yml) supplies a temporary PostgreSQL service on both supported Go versions.
 
 ## Changes to public behavior
 

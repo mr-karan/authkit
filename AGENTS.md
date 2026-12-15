@@ -1,15 +1,24 @@
 # Working on authkit
 
-Authkit verifies OpenID Connect browser sign-ins for Go applications. Start with the [README](README.md), [integration guide](docs/integration.md) and [working example](examples/web). Run commands from the module root. Keep compatibility with the Go version in [go.mod](go.mod).
+Authkit supports OIDC and optional SQL-backed accounts for Go web apps. Read the [account cookbook](docs/cookbook) for password, mail and access changes. Start with the [README](README.md), [integration guide](docs/integration.md) and [working example](examples/web). Run commands from the module root. Keep compatibility with the Go version in [go.mod](go.mod).
 
 ## Keep one implementation of the login flow
 
 - Put protocol and claim checks in `login`. Use go-oidc and x/oauth2. Keep signing, JWT parsing and PKCE primitives upstream.
 - Put HTTP translation in `loginhttp`. Handlers must call the same Begin and Finish methods as a custom integration. Preserve raw query bytes and duplicate cookie names.
 - Put pending login stores in `attempt`. Keep the store interface and record types in `login` so the dependency points one way. Keep SQL drivers out of the core.
-- Stop at the verified identity. Leave users, admission, session persistence, credential scopes, policy and audit transactions with the caller. Avoid application imports, vendor-specific account models and framework dependencies in the core.
+- Keep the OIDC packages independent. They return a verified identity. The application can select the optional account service or provide its own admission and session code. Avoid application imports, vendor-specific account models and framework dependencies in the core.
 - Put synthetic TLS issuer behavior in `logintest`. Production packages must never import test helpers or example dependencies.
 - Keep OAuth consent, issuance, refresh and revocation outside the browser flow. See [CLI and API access](docs/cli.md).
+
+## Keep account operations consistent
+
+- Put local account lifecycle, global role checks and session management in `account`. Both login methods must use the same session path. Leave object ownership, tenant membership and privileged administrative decisions in the application.
+- Keep `accountmail` optional. Use a synthetic inbox and a loopback TLS relay in tests. Never send real invitations or recovery messages from a test or demo.
+- Bind OIDC to the exact pre-provisioned issuer and subject. Email equality never links credentials. A reset cannot create a password for an OIDC or pending account.
+- Verify link digest, purpose, lifecycle state and expiry in the same conditional write that consumes the link. Password changes invalidate sessions in that write. Retain tests for concurrent redemption on both SQL engines.
+- Keep tokens out of queries, logs and errors. Preserve generic recovery responses, bounded hashing and queue limits, same-origin form checks and mandatory TLS for mail.
+- Update the [demo](examples/accounts) and [operations guide](docs/cookbook/operations.md) when the defaults, tables or public HTTP contract change.
 
 ## Design a helper from a caller's problem
 

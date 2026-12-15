@@ -1,0 +1,26 @@
+# Try login, invitations and password recovery
+
+Run from the repository root with Go 1.26 or later.
+
+```sh
+go run ./examples/accounts
+```
+
+The app listens at [127.0.0.1:8090](http://127.0.0.1:8090). It creates an in-memory SQLite database and prints the location of a private temporary directory. That directory is the mail inbox. Each message is a plain-text file. No SMTP account is needed.
+
+1. Open the invitation file locally and follow the **entire** URL, including the fragment after `#`. The browser uses JavaScript to move the fragment into the form and clear the address bar.
+2. Choose a test password of at least 15 characters. Sign in as `admin`. Select **View reports** to check the authenticated user and role.
+3. Return home and select **Invite a member**. Enter `sam` and `sam@example.org`. Open the new invitation in a separate browser profile. Choose a password and sign in as `sam`.
+4. Sam can view reports. **Invite a member** now returns 403. The invitation handler always assigns `member`.
+5. Keep Sam signed in. Open [Forgot password](http://127.0.0.1:8090/auth/forgot) in the other profile, enter `sam@example.org` and follow the new reset link. Set a different password. The inbox receives a change notification.
+6. Reload Sam's reports page. The old session returns 401. Sign in with the new password. Try **Change password** and **Sign out** as well.
+
+Use synthetic data. Every message goes into the same local directory. Treat those files as sensitive. Ctrl+C shuts down the demo and removes its mailbox. After a crash, clean up the printed directory separately. Accounts disappear on restart.
+
+## Optional OIDC
+
+Register a public client with S256 PKCE and callback `http://127.0.0.1:8090/callback`. Set `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_SUBJECT` before launching. The subject must be the exact value for this client. The example pre-provisions it as `colleague` with the member role. Select **Use SSO** and check **View reports**.
+
+The app starts with local login alone when `OIDC_ISSUER` is unset. Setting it enables real provider discovery. [The automated integration test](../../account/flow_test.go) uses an isolated TLS provider instead.
+
+Use the [cookbook](../../docs/cookbook) to switch to HTTPS, a persistent database and a real relay. Keep the local mailbox and automatic bootstrap confined to this demo.

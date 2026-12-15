@@ -1,0 +1,230 @@
+// Package account provides optional SQL-backed accounts for Go web apps.
+// Use one service per application database. Each account is either local
+// (invitation and password) or pre-provisioned for an exact OIDC subject.
+package account
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	_ "embed"
+	"encoding/base64"
+	"errors"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/alexedwards/argon2id"
+	"github.com/mr-karan/authkit/login"
+)
+
+// Schema is the application-managed initial migration. New never executes it.
+//
+//go:embed schema.sql
+var Schema string
+
+var (
+	// ErrDenied covers invalid credentials, ineligible users and invalid links.
+	ErrDenied = errors.New("account: request denied")
+	// ErrPassword indicates a new password failed policy.
+	ErrPassword = errors.New("account: password rejected")
+	// ErrDelivery means the mail transport failed.
+	ErrDelivery = errors.New("account: delivery failed")
+	// ErrUnavailable indicates a storage or capacity failure.
+	ErrUnavailable = errors.New("account: unavailable")
+)
+
+// Config describes a single app. Use a trusted HTTPS origin without a path.
+// Development permits HTTP on the IPv4 loopback interface only.
+type Config struct {
+	DB          *sql.DB
+	Origin      string
+	CookieName  string
+	Development bool
+	Roles       map[string][]string
+	// Mailer enables local invitations, password login and recovery.
+	// Leave nil for OIDC-only deployments.
+	Mailer Mailer
+	// RejectPassword optionally checks a local breached-password blocklist.
+	// Never log the supplied password or send it to a remote service.
+	RejectPassword func(string) bool
+	// OnError receives bounded operational failures from the mail worker.
+	// It must be concurrency safe. No account or provider data is included.
+	OnError func(error)
+}
+
+// Service owns a bounded mail worker when local passwords are enabled.
+// Close it before closing the application database.
+type Service struct {
+	db             *sql.DB
+	origin, cookie string
+	secure         bool
+	roles          map[string]map[string]bool
+	mailer         Mailer
+	reject         func(string) bool
+	report         func(error)
+	now            func() time.Time
+	dummy          string
+	slots          chan struct{}
+	jobs           chan job
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	limits         limiter
+}
+
+var label = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+
+func validEmail(s string) bool {
+	a, err := mail.ParseAddress(s)
+	return err == nil && a.Address == s && a.Name == "" && len(s) <= 254 &&
+		strings.Count(s, "@") == 1 && strings.IndexFunc(s, func(r rune) bool { return r < 33 || r > 126 }) < 0
+}
+
+func normalize(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// New starts an independent service. Use the same configuration on every replica.
+func New(cfg Config) (*Service, error) {
+	u, err := url.Parse(cfg.Origin)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != cfg.Origin ||
+		u.Host != strings.ToLower(u.Host) || strings.HasSuffix(u.Host, ":") ||
+		(u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") ||
+		(u.Scheme != "https" && !(cfg.Development && u.Scheme == "http" && u.Hostname() == "127.0.0.1")) ||
+		cfg.DB == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
+		return nil, errors.New("account: invalid origin, database, cookie name or roles")
+	}
+	s := &Service{db: cfg.DB, origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
+		mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, slots: make(chan struct{}, 2)}
+	s.cookie = "__Host-" + cfg.CookieName
+	if !s.secure {
+		s.cookie = "dev-" + cfg.CookieName
+	}
+	for role, grants := range cfg.Roles {
+		if !label.MatchString(role) {
+			return nil, errors.New("account: invalid role")
+		}
+		s.roles[role] = make(map[string]bool)
+		for _, action := range grants {
+			if strings.TrimSpace(action) == "" {
+				return nil, errors.New("account: empty permission")
+			}
+			s.roles[role][action] = true
+		}
+	}
+	if s.mailer != nil {
+		s.dummy, err = argon2id.CreateHash(rand.Text(), &params)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		s.jobs = make(chan job, 64)
+		ctx, cancel := context.WithCancel(context.Background())
+		s.cancel = cancel
+		s.wg.Go(func() { s.worker(ctx) })
+	}
+	return s, nil
+}
+
+// Close stops the worker. Pending messages can be lost on shutdown.
+func (s *Service) Close() {
+	if s.cancel != nil {
+		s.cancel()
+		s.wg.Wait()
+	}
+}
+
+func token() string {
+	var b [32]byte
+	rand.Read(b[:])
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+func digest(raw string) string {
+	h := sha256.Sum256([]byte(raw))
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+func affected(res sql.Result, err error) error {
+	if err != nil {
+		return ErrUnavailable
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return ErrUnavailable
+	}
+	if n != 1 {
+		return ErrDenied
+	}
+	return nil
+}
+
+// ProvisionOIDC registers an exact identity obtained by a trusted provisioning
+// process. Never take the role, issuer or subject from an unauthenticated form.
+func (s *Service) ProvisionOIDC(ctx context.Context, username, email, role string, id login.ExternalID) error {
+	username, email = normalize(username), normalize(email)
+	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil || id.Issuer == "" || id.Subject == "" {
+		return ErrDenied
+	}
+	return affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users
+        (id,username,email,role,issuer,subject) VALUES ($1,$2,$3,$4,$5,$6)
+        ON CONFLICT DO NOTHING`, rand.Text(), username, email, role, id.Issuer, id.Subject))
+}
+
+// SetRole is a privileged operation. Active sessions see changes on their next request.
+func (s *Service) SetRole(ctx context.Context, id, role string) error {
+	if s.roles[role] == nil {
+		return ErrDenied
+	}
+	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET role=$1 WHERE id=$2
+        AND (password_hash IS NOT NULL OR issuer IS NOT NULL)`, role, id))
+}
+
+// Disable invalidates all sessions and outstanding links in the same update.
+func (s *Service) Disable(ctx context.Context, id string) error {
+	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET disabled=1,revision=revision+1,
+        link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$1`, id))
+}
+
+// RevokeAll invalidates every current session, including the caller's.
+func (s *Service) RevokeAll(ctx context.Context, id string) error {
+	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET revision=revision+1 WHERE id=$1`, id))
+}
+
+// Purge removes expired or invalidated sessions and clears expired link digests.
+// It never removes users, including unclaimed invitations.
+func (s *Service) Purge(ctx context.Context) error {
+	now := s.now().Unix()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM authkit_sessions WHERE expires<=$1
+        OR NOT EXISTS (SELECT 1 FROM authkit_users u WHERE u.id=authkit_sessions.user_id
+        AND u.revision=authkit_sessions.revision)`, now); err != nil {
+		return ErrUnavailable
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE authkit_users SET link_digest=NULL,link_kind=NULL,link_until=NULL
+        WHERE link_until<=$1`, now)
+	if err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// LookupID resolves a username for privileged administrative operations,
+// including revoking an unclaimed invitation. Do not expose it publicly.
+func (s *Service) LookupID(ctx context.Context, username string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, "SELECT id FROM authkit_users WHERE username=$1", normalize(username)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrDenied
+	}
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	return id, nil
+}
+
+// Enable restores a disabled account. Previous sessions and links stay invalid.
+// A pending user needs a new invitation.
+func (s *Service) Enable(ctx context.Context, id string) error {
+	return affected(s.db.ExecContext(ctx, "UPDATE authkit_users SET disabled=0 WHERE id=$1 AND disabled=1", id))
+}

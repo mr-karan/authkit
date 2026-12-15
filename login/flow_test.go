@@ -1,0 +1,396 @@
+package login_test
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mr-karan/authkit/attempt"
+	"github.com/mr-karan/authkit/login"
+	"github.com/mr-karan/authkit/logintest"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newClient(t *testing.T, cfg login.Config) *login.Client {
+	t.Helper()
+	m, _ := attempt.NewMemory(100)
+	c, err := login.New(t.Context(), cfg, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func begin(t *testing.T, c *login.Client, i *logintest.Issuer, claims map[string]any) login.Request {
+	t.Helper()
+	start, err := c.Begin(t.Context(), "test", login.Request{Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(i.Authorize(t, start.URL, claims))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return login.Request{
+		Method:      "GET",
+		RawQuery:    u.RawQuery,
+		EscapedPath: u.EscapedPath(),
+		Cookies:     []*http.Cookie{start.Cookie},
+	}
+}
+
+func failure(t *testing.T, err error, kind login.Kind, reason string) {
+	t.Helper()
+	var f *login.Failure
+	if !errors.As(err, &f) || f.Kind != kind || reason != "" && f.Reason != reason {
+		t.Fatalf("got %v, want %v %v", err, kind, reason)
+	}
+}
+
+func TestVerifiedClaims(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.TrustedAudiences = []string{"other"}
+	c := newClient(t, i.Config())
+	for _, tc := range []struct {
+		name    string
+		claims  map[string]any
+		allowed bool
+	}{
+		{"wrong issuer", map[string]any{"iss": "https://another.example"}, false},
+		{"expired", map[string]any{"exp": 1}, false},
+		{"missing issued time", map[string]any{"iat": nil}, false},
+		{"future issued time", map[string]any{"iat": time.Now().Add(time.Hour).Unix()}, false},
+		{"wrong client", map[string]any{"aud": "other"}, false},
+		{"untrusted additional audience", map[string]any{"aud": []string{"test-client", "bad"}, "azp": "test-client"}, false},
+		{"missing azp", map[string]any{"aud": []string{"test-client", "other"}}, false},
+		{"wrong azp", map[string]any{"azp": "other"}, false},
+		{"valid multi audience", map[string]any{"aud": []string{"test-client", "other"}, "azp": "test-client"}, true},
+		{"missing subject", map[string]any{"sub": ""}, false},
+		{"missing nonce", map[string]any{"nonce": nil}, false},
+		{"nonce mismatch", map[string]any{"nonce": "other"}, false},
+		{"malformed flag", map[string]any{"email_verified": "true"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := begin(t, c, i, tc.claims)
+			got, clear, err := c.Finish(t.Context(), "test", r)
+			if clear == nil || clear.MaxAge != -1 {
+				t.Fatal("cookie not cleared")
+			}
+			if tc.allowed {
+				if err != nil || got.Identity.Subject == "" {
+					t.Fatal(err)
+				}
+			} else {
+				failure(t, err, login.Denied, "")
+				if got.Identity.Subject != "" || got.Next != "" {
+					t.Fatal("partial result")
+				}
+			}
+		})
+	}
+}
+
+func TestCallbackBinding(t *testing.T) {
+	i := logintest.New(t)
+	c := newClient(t, i.Config())
+	good := begin(t, c, i, nil)
+	for _, edit := range []func(*login.Request){
+		func(r *login.Request) { r.RawQuery += "&state=second" },
+		func(r *login.Request) { r.RawQuery += "&code=second" },
+		func(r *login.Request) { r.RawQuery += "&bad=%xx" },
+		func(r *login.Request) { r.RawQuery += "&error=access_denied" },
+		func(r *login.Request) { r.RawQuery = strings.Replace(r.RawQuery, "iss=", "ignored=", 1) },
+		func(r *login.Request) { r.RawQuery = strings.Replace(r.RawQuery, "iss=", "iss=other", 1) },
+		func(r *login.Request) { r.EscapedPath = "/wrong" },
+		func(r *login.Request) { r.Cookies = nil },
+		func(r *login.Request) { r.Cookies = append(r.Cookies, r.Cookies[0]) },
+		func(r *login.Request) { r.Cookies = []*http.Cookie{{Name: r.Cookies[0].Name, Value: rand.Text()}} },
+	} {
+		r := good
+		edit(&r)
+		_, _, err := c.Finish(t.Context(), "test", r)
+		failure(t, err, login.Denied, "")
+	}
+	if i.Exchanges() != 0 {
+		t.Fatal("exchanged before binding checks")
+	}
+	var wg sync.WaitGroup
+	var successes atomic.Int32
+	for range 8 {
+		wg.Go(func() {
+			_, _, err := c.Finish(t.Context(), "test", good)
+			if err == nil {
+				successes.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if successes.Load() != 1 || i.Exchanges() != 1 {
+		t.Fatal("callback not single use")
+	}
+}
+
+func TestCancellationAndRedaction(t *testing.T) {
+	i := logintest.New(t)
+	c := newClient(t, i.Config())
+	for _, tc := range []struct {
+		code string
+		kind login.Kind
+	}{
+		{"access_denied", login.Denied}, {"temporarily_unavailable", login.Unavailable}, {"unauthorized_client", login.Misconfigured}, {"private-provider-text", login.Denied},
+	} {
+		r := begin(t, c, i, nil)
+		query, _ := url.ParseQuery(r.RawQuery)
+		query.Del("code")
+		query.Set("error", tc.code)
+		query.Set("error_description", "private-provider-text")
+		r.RawQuery = query.Encode()
+		_, clear, err := c.Finish(t.Context(), "test", r)
+		failure(t, err, tc.kind, "")
+		if clear == nil || strings.Contains(fmt.Sprintf("%#v", err), "private-provider-text") {
+			t.Fatal("cancellation not sanitized")
+		}
+		_, _, err = c.Finish(t.Context(), "test", r)
+		failure(t, err, login.Denied, "state_invalid")
+	}
+	if i.Exchanges() != 0 {
+		t.Fatal("cancellation exchanged a code")
+	}
+}
+
+func TestUserInfo(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.UserInfo = login.WhenEmailOrVerificationMissing
+	i.Provider.TokenClaims = []string{"hd"}
+	i.Provider.AllowStringEmailVerified = true
+	c := newClient(t, i.Config())
+	i.SetUserInfo(map[string]any{
+		"sub":            "person-1",
+		"email":          "a@example.org",
+		"email_verified": true,
+		"hd":             "other.example",
+		"name":           "From profile",
+	})
+	r := begin(t, c, i, map[string]any{"email": "a@example.org", "hd": "example.org"})
+	result, _, err := c.Finish(t.Context(), "test", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result.Identity
+	if x, ok := id.VerifiedEmail(); !ok ||
+		x != "a@example.org" ||
+		id.Source("email") != login.UserInfo ||
+		id.Source("email_verified") != login.UserInfo {
+		t.Fatal("incorrect email source")
+	}
+	if x, ok := id.TokenString("hd"); !ok || x != "example.org" || id.Source("hd") != login.IDToken || id.Name != "From profile" {
+		t.Fatal("claim mixup")
+	}
+	if id.ExternalID() != (login.ExternalID{Issuer: i.Server.URL, Subject: "person-1"}) {
+		t.Fatal("unstable key")
+	}
+	for _, flag := range []any{false, "false"} {
+		r = begin(t, c, i, map[string]any{"email_verified": flag})
+		result, _, err = c.Finish(t.Context(), "test", r)
+		if err != nil || result.Identity.EmailVerified == nil || *result.Identity.EmailVerified || result.Identity.Email != "" {
+			t.Fatal("upgraded false")
+		}
+	}
+	for _, profile := range []map[string]any{
+		{"sub": "other", "email": "a@example.org"},
+		{"sub": "person-1", "email": "other@example.org"},
+		{"sub": "person-1", "email_verified": true},
+	} {
+		i.SetUserInfo(profile)
+		_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"email": "a@example.org"}))
+		failure(t, err, login.Denied, "")
+	}
+}
+
+func TestKeyRotationAndOutage(t *testing.T) {
+	i := logintest.New(t)
+	cfg := i.Config()
+	base := cfg.Transport
+	var down atomic.Bool
+	cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if down.Load() && r.URL.Path == "/keys" {
+			return &http.Response{StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("private"))}, nil
+		}
+		return base.RoundTrip(r)
+	})
+	c := newClient(t, cfg)
+	accept := func() {
+		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	accept()
+	down.Store(true)
+	accept() // cached key remains usable
+	i.Rotate(t)
+	var wg sync.WaitGroup
+	for range 6 {
+		r := begin(t, c, i, nil)
+		wg.Go(func() {
+			_, _, err := c.Finish(t.Context(), "test", r)
+			var f *login.Failure
+			if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Reason != "keys_unavailable" || f.HTTPStatus != 503 {
+				t.Errorf("wrong failure: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	down.Store(false)
+	accept()
+}
+
+func TestClientAuth(t *testing.T) {
+	i := logintest.New(t)
+	secret := rand.Text()
+	for _, tc := range []struct {
+		auth login.Auth
+		mode string
+	}{
+		{login.PublicClient(), "public"}, {login.ClientSecretBasic(secret), "basic"}, {login.ClientSecretPost(secret), "post"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cfg := i.Config()
+			cfg.Providers[0].Auth = tc.auth
+			base := cfg.Transport
+			cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/token" {
+					b, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					r.Body.Close()
+					r.Body = io.NopCloser(strings.NewReader(string(b)))
+					body, _ := url.ParseQuery(string(b))
+					_, s, basic := r.BasicAuth()
+					if basic != (tc.mode == "basic") ||
+						basic && s != secret ||
+						body.Has("client_secret") != (tc.mode == "post") ||
+						tc.mode == "post" && body.Get("client_secret") != secret {
+						t.Error("incorrect client authentication")
+					}
+				}
+				return base.RoundTrip(r)
+			})
+			c := newClient(t, cfg)
+			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLimits(t *testing.T) {
+	i := logintest.New(t)
+	c := newClient(t, i.Config())
+	r := login.Request{Method: "GET"}
+	for range 4 {
+		a, err := c.Begin(t.Context(), "test", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Cookies = append(r.Cookies, a.Cookie)
+	}
+	_, err := c.Begin(t.Context(), "test", r)
+	failure(t, err, login.Limited, "too_many_attempts")
+}
+
+type badVerifier struct{ login.AttemptStore }
+
+func (b badVerifier) Put(ctx context.Context, key [32]byte, a login.Attempt, now time.Time) error {
+	a.Verifier = rand.Text()
+	return b.AttemptStore.Put(ctx, key, a, now)
+}
+
+func TestProviderRejectsBadPKCE(t *testing.T) {
+	i := logintest.New(t)
+	m, _ := attempt.NewMemory(4)
+	c, err := login.New(t.Context(), i.Config(), badVerifier{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
+	failure(t, err, login.Denied, "invalid_grant")
+	if i.Exchanges() != 1 {
+		t.Fatal("repeated exchange")
+	}
+}
+
+func TestTwoRegistrations(t *testing.T) {
+	i := logintest.New(t)
+	cfg := i.Config()
+	other := i.Provider
+	other.Key = "second"
+	other.CallbackURL = "https://app.example/second"
+	cfg.Providers = append(cfg.Providers, other)
+	c := newClient(t, cfg)
+	r := begin(t, c, i, nil)
+	wrong := r
+	wrong.EscapedPath = "/second"
+	_, clear, err := c.Finish(t.Context(), "second", wrong)
+	failure(t, err, login.Denied, "state_invalid")
+	if clear != nil || i.Exchanges() != 0 {
+		t.Fatal("another registration touched the pending login")
+	}
+	if _, _, err := c.Finish(t.Context(), "test", r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoopbackCookie(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.CallbackURL = "http://127.0.0.1:8080/callback"
+	cfg := i.Config()
+	cfg.AllowLoopbackHTTP = true
+	c := newClient(t, cfg)
+	r := begin(t, c, i, nil)
+	cookie := r.Cookies[0]
+	if cookie.Secure || !strings.HasPrefix(cookie.Name, "dev-") || !cookie.HttpOnly {
+		t.Fatal("unexpected development cookie")
+	}
+	_, clear, err := c.Finish(t.Context(), "test", r)
+	if err != nil || clear == nil || clear.Name != cookie.Name || clear.Secure {
+		t.Fatal("failed to expire development cookie")
+	}
+}
+
+type offlineStore struct{ login.AttemptStore }
+
+func (offlineStore) Take(context.Context, [32]byte, time.Time) (login.Attempt, bool, error) {
+	return login.Attempt{}, false, errors.New("private store error")
+}
+
+func TestStoreFailure(t *testing.T) {
+	i := logintest.New(t)
+	m, _ := attempt.NewMemory(1)
+	c, err := login.New(t.Context(), i.Config(), offlineStore{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := begin(t, c, i, nil)
+	_, err = c.Begin(t.Context(), "test", login.Request{Method: http.MethodGet})
+	failure(t, err, login.Unavailable, "store_full")
+	_, clear, err := c.Finish(t.Context(), "test", r)
+	failure(t, err, login.Unavailable, "store_down")
+	if clear != nil || i.Exchanges() != 0 || strings.Contains(err.Error(), "private") {
+		t.Fatal("cleared cookie, exchanged code or leaked store failure")
+	}
+}

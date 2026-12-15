@@ -1,0 +1,182 @@
+package login
+
+import (
+	"context"
+	"encoding/json"
+	"net/mail"
+	"regexp"
+	"strings"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+// UserInfoMode controls lookup of a matching profile after token verification.
+type UserInfoMode uint8
+
+const (
+	UserInfoOff UserInfoMode = iota
+	WhenEmailMissing
+	WhenEmailOrVerificationMissing
+)
+
+// Source records the origin of a selected claim.
+type Source uint8
+
+const (
+	Missing Source = iota
+	IDToken
+	UserInfo
+)
+
+// ExternalID is the stable, case-sensitive key for an external account.
+type ExternalID struct{ Issuer, Subject string }
+
+// Identity contains the verified subject and optional profile fields. Only
+// requested ID token fields appear in Claims. EmailVerified is nil if absent.
+type Identity struct {
+	Provider, Issuer, Subject string
+	Email, Name, Picture      string
+	EmailVerified             *bool
+	Claims                    map[string]json.RawMessage
+	sources                   map[string]Source
+}
+
+// ExternalID returns the exact issuer and subject.
+func (id Identity) ExternalID() ExternalID { return ExternalID{id.Issuer, id.Subject} }
+
+// Source reports the origin of a claim by its wire name, such as email_verified.
+func (id Identity) Source(field string) Source { return id.sources[field] }
+
+// TokenString reads a nonempty string from the selected ID token claims.
+func (id Identity) TokenString(name string) (string, bool) {
+	var v string
+	if json.Unmarshal(id.Claims[name], &v) != nil || v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func emailDomain(email string) string {
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok ||
+		local == "" ||
+		len(domain) > 253 ||
+		strings.IndexFunc(email, spaceOrControl) >= 0 {
+		return ""
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if !domainLabel.MatchString(label) {
+			return ""
+		}
+	}
+	a, err := mail.ParseAddress(email)
+	if err != nil || a.Address != email || a.Name != "" {
+		return ""
+	}
+	return strings.ToLower(domain)
+}
+
+// VerifiedEmail requires an explicitly verified bare address. It does not
+// establish membership in an organization.
+func (id Identity) VerifiedEmail() (string, bool) {
+	if id.EmailVerified == nil ||
+		!*id.EmailVerified ||
+		emailDomain(id.Email) == "" ||
+		id.Source("email") == Missing ||
+		id.Source("email") != id.Source("email_verified") {
+		return "", false
+	}
+	return id.Email, true
+}
+
+// DomainIn matches a bare address against exact DNS domains. An empty list
+// matches nothing. It never interprets wildcards or accepts subdomains implicitly.
+func DomainIn(email string, domains []string) bool {
+	d := emailDomain(email)
+	if d == "" {
+		return false
+	}
+	for _, allowed := range domains {
+		if strings.ToLower(strings.TrimSpace(allowed)) == d {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *provider) profile(id *Identity, claims map[string]json.RawMessage, source Source) bool {
+	for name, target := range map[string]*string{"email": &id.Email, "name": &id.Name, "picture": &id.Picture} {
+		if source == UserInfo && name != "email" && *target != "" {
+			continue
+		}
+		raw := claims[name]
+		if raw == nil || string(raw) == "null" {
+			continue
+		}
+		if json.Unmarshal(raw, target) != nil {
+			return false
+		}
+		id.sources[name] = source
+	}
+	delete(id.sources, "email_verified")
+	id.EmailVerified = nil
+	raw := claims["email_verified"]
+	if raw == nil || string(raw) == "null" {
+		return true
+	}
+	if p.AllowStringEmailVerified && (string(raw) == `"true"` || string(raw) == `"false"`) {
+		raw = raw[1 : len(raw)-1]
+	}
+	if json.Unmarshal(raw, &id.EmailVerified) != nil {
+		return false
+	}
+	id.sources["email_verified"] = source
+	return true
+}
+
+func (p *provider) identity(ctx context.Context, sub string, claims map[string]json.RawMessage, tok *oauth2.Token) (Identity, error) {
+	id := Identity{
+		Provider: p.Key,
+		Issuer:   p.Issuer,
+		Subject:  sub,
+		Claims:   make(map[string]json.RawMessage),
+		sources:  map[string]Source{"iss": IDToken, "sub": IDToken},
+	}
+	for _, name := range p.TokenClaims {
+		if raw := claims[name]; raw != nil && string(raw) != "null" {
+			id.Claims[name] = raw
+			id.sources[name] = IDToken
+		}
+	}
+	if !p.profile(&id, claims, IDToken) {
+		return Identity{}, p.fail(Denied, "verify", "invalid_profile")
+	}
+	missing := strings.TrimSpace(id.Email) == ""
+	explicitFalse := id.EmailVerified != nil && !*id.EmailVerified
+	missingFlag := id.EmailVerified == nil && p.UserInfo == WhenEmailOrVerificationMissing
+	if p.UserInfo == UserInfoOff || explicitFalse || !(missing || missingFlag) {
+		return id, nil
+	}
+	call := p.call(false)
+	info, err := p.discovered.UserInfo(oidc.ClientContext(ctx, call.client()), oauth2.StaticTokenSource(tok))
+	if err != nil {
+		return Identity{}, p.requestFailure(ctx, "userinfo", call, err)
+	}
+	if info.Subject != sub {
+		return Identity{}, p.fail(Denied, "userinfo", "subject_mismatch")
+	}
+	var fields map[string]json.RawMessage
+	old := id.Email
+	// UserInfo must supply the whole email pair. Never inherit either half.
+	id.Email = ""
+	if info.Claims(&fields) != nil || !p.profile(&id, fields, UserInfo) {
+		return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+	}
+	if strings.TrimSpace(id.Email) == "" || !missing && old != id.Email {
+		return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+	}
+	return id, nil
+}

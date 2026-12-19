@@ -200,4 +200,9 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 
 Before `v1.0.0`, minor releases (`v0.x.0`) may include breaking API or schema changes, documented in the release notes. Patch releases (`v0.x.y`) are reserved for bug fixes, security fixes and backward-compatible additions. Pin a tagged release in `go.mod` and run your integration suite before upgrading.
 
+### Unreleased: v0.2.0
+
+- `login.Failure` gains `Audiences []string`, the refused ID token `aud` values for `audience_invalid`. See [handle failures](docs/integration.md#handle-failures).
+- Breaking: `Failure` is no longer comparable. Code that compares `Failure` values with `==` or uses `Failure` as a map key stops compiling, and comparing two `Failure` values held in interfaces panics. Compare the fields you need instead. `errors.As` and `errors.Is` work as before.
+
 See [contributing](CONTRIBUTING.md) and the [MIT license](LICENSE).

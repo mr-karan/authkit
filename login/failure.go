@@ -10,9 +10,10 @@ const (
 	Limited       Kind = "limited"
 )
 
-// Failure contains only local codes, trusted configuration keys, numbers and
-// refused audiences. Use errors.As to inspect it. No upstream error, token or
-// response is retained.
+// Failure contains only local codes, trusted configuration keys, numbers and,
+// for audience_invalid, up to 5 aud values from the verified ID token. Use
+// errors.As to inspect it. No upstream error, raw token or response is
+// retained.
 type Failure struct {
 	Kind                       Kind
 	Stage, Reason              string
@@ -20,10 +21,11 @@ type Failure struct {
 	HTTPStatus                 int
 	// Audiences lists the ID token aud values that are neither ClientID nor in
 	// TrustedAudiences, in token order. It is set only when Reason is
-	// "audience_invalid" and is nil otherwise. It holds at most 5 values. Each
-	// non-printable rune becomes U+FFFD, then each value is cut to at most 128
-	// bytes. Error leaves them out. Log them with %q or a structured logger so
-	// the values stay distinct.
+	// "audience_invalid" and is nil otherwise. It holds at most the first 5
+	// refused values, so the token may carry more. Each non-printable rune
+	// becomes U+FFFD, then each value is cut to at most 128 bytes, so a value
+	// may be truncated. Error leaves them out. Log them with %q or a
+	// structured logger so the values stay distinct.
 	Audiences []string
 }
 

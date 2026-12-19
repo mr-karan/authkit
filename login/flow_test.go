@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -392,5 +393,47 @@ func TestStoreFailure(t *testing.T) {
 	failure(t, err, login.Unavailable, "store_down")
 	if clear != nil || i.Exchanges() != 0 || strings.Contains(err.Error(), "private") {
 		t.Fatal("cleared cookie, exchanged code or leaked store failure")
+	}
+}
+
+func TestTokenStrings(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.TokenClaims = []string{"groups"}
+	c := newClient(t, i.Config())
+
+	for _, tc := range []struct {
+		name   string
+		claims map[string]any
+		want   []string
+		ok     bool
+	}{
+		{"valid array", map[string]any{"groups": []string{"team-a-admin", "team-b-member"}}, []string{"team-a-admin", "team-b-member"}, true},
+		{"empty array", map[string]any{"groups": []string{}}, []string{}, true},
+		{"missing", nil, nil, false},
+		{"null claim", map[string]any{"groups": nil}, nil, false},
+		{"scalar string", map[string]any{"groups": "team-a-admin"}, nil, false},
+		{"number", map[string]any{"groups": 42}, nil, false},
+		{"object", map[string]any{"groups": map[string]string{"a": "b"}}, nil, false},
+		{"null element", map[string]any{"groups": []any{"team-a-admin", nil}}, nil, false},
+		{"non-string element", map[string]any{"groups": []any{"team-a-admin", 7}}, nil, false},
+		{"empty string element", map[string]any{"groups": []string{"team-a-admin", ""}}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.claims))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := res.Identity.TokenStrings("groups")
+			if ok != tc.ok || !slices.Equal(got, tc.want) {
+				t.Fatalf("TokenStrings() = (%v, %v), want (%v, %v)", got, ok, tc.want, tc.ok)
+			}
+			if ok && len(got) > 0 {
+				got[0] = "mutated"
+				again, ok2 := res.Identity.TokenStrings("groups")
+				if !ok2 || again[0] == "mutated" {
+					t.Fatal("TokenStrings returned aliased slice")
+				}
+			}
+		})
 	}
 }

@@ -49,12 +49,44 @@ func (id Identity) ExternalID() ExternalID { return ExternalID{id.Issuer, id.Sub
 func (id Identity) Source(field string) Source { return id.sources[field] }
 
 // TokenString reads a nonempty string from the selected ID token claims.
+// Claims sourced from UserInfo never satisfy TokenString.
 func (id Identity) TokenString(name string) (string, bool) {
+	if id.Source(name) != IDToken {
+		return "", false
+	}
 	var v string
 	if json.Unmarshal(id.Claims[name], &v) != nil || v == "" {
 		return "", false
 	}
 	return v, true
+}
+
+func parseStrings(raw json.RawMessage) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var elems []*string
+	if json.Unmarshal(raw, &elems) != nil || elems == nil {
+		return nil, false
+	}
+	out := make([]string, len(elems))
+	for i, elem := range elems {
+		if elem == nil || *elem == "" {
+			return nil, false
+		}
+		out[i] = *elem
+	}
+	return out, true
+}
+
+// TokenStrings reads an array of nonempty strings from the selected ID token
+// claims. An empty JSON array returns an empty slice and true; missing, null,
+// non-array, UserInfo-sourced, or malformed values return nil and false.
+func (id Identity) TokenStrings(name string) ([]string, bool) {
+	if id.Source(name) != IDToken {
+		return nil, false
+	}
+	return parseStrings(id.Claims[name])
 }
 
 var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)

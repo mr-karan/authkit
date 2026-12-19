@@ -1,10 +1,12 @@
 package login
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/mail"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -189,6 +191,51 @@ func (p *provider) profile(id *Identity, claims map[string]json.RawMessage, sour
 	return true
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) == 0 || string(b) == "null"
+}
+
+func externalizedClaims(claims map[string]json.RawMessage, requested []string) (fields []string, unnamed, malformed bool) {
+	if len(requested) == 0 {
+		return nil, false, false
+	}
+	rawNames := claims["_claim_names"]
+	if !isJSONNull(rawNames) {
+		var names map[string]json.RawMessage
+		if json.Unmarshal(rawNames, &names) != nil {
+			return nil, false, true
+		}
+		for _, name := range requested {
+			if v, ok := names[name]; ok && !isJSONNull(v) {
+				fields = append(fields, name)
+			}
+		}
+		return fields, false, false
+	}
+	rawSources := claims["_claim_sources"]
+	if !isJSONNull(rawSources) {
+		var sources map[string]json.RawMessage
+		if json.Unmarshal(rawSources, &sources) != nil {
+			return nil, false, true
+		}
+		if len(sources) > 0 {
+			for _, name := range requested {
+				if isJSONNull(claims[name]) {
+					return nil, true, false
+				}
+			}
+		}
+	}
+	return nil, false, false
+}
+
+func (p *provider) overageFailure(stage, field string) *Failure {
+	f := p.fail(Denied, stage, "claim_overage")
+	f.Field = field
+	return f
+}
+
 func (p *provider) identity(ctx context.Context, sub string, claims map[string]json.RawMessage, tok *oauth2.Token) (Identity, error) {
 	id := Identity{
 		Provider: p.Key,
@@ -197,7 +244,22 @@ func (p *provider) identity(ctx context.Context, sub string, claims map[string]j
 		Claims:   make(map[string]json.RawMessage),
 		sources:  map[string]Source{"iss": IDToken, "sub": IDToken},
 	}
+	tokenOverage, unnamedOverage, malformed := externalizedClaims(claims, p.TokenClaims)
+	if malformed {
+		return Identity{}, p.fail(Denied, "verify", "invalid_claims")
+	}
+	if unnamedOverage {
+		return Identity{}, p.overageFailure("verify", "")
+	}
+	for _, name := range tokenOverage {
+		if !slices.Contains(p.UserInfoClaims, name) {
+			return Identity{}, p.overageFailure("verify", name)
+		}
+	}
 	for _, name := range p.TokenClaims {
+		if slices.Contains(tokenOverage, name) {
+			continue
+		}
 		if raw := claims[name]; raw != nil && string(raw) != "null" {
 			id.Claims[name] = raw
 			id.sources[name] = IDToken
@@ -243,13 +305,32 @@ func (p *provider) identity(ctx context.Context, sub string, claims map[string]j
 			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
 		}
 	}
-	for _, name := range p.UserInfoClaims {
-		if id.sources[name] != Missing {
-			continue
+	if needClaims {
+		uiOverage, uiUnnamed, uiMalformed := externalizedClaims(fields, p.UserInfoClaims)
+		if uiMalformed {
+			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
 		}
-		if raw := fields[name]; raw != nil && string(raw) != "null" {
-			id.Claims[name] = raw
-			id.sources[name] = UserInfo
+		if uiUnnamed {
+			return Identity{}, p.overageFailure("userinfo", "")
+		}
+		for _, name := range uiOverage {
+			if id.sources[name] == Missing {
+				return Identity{}, p.overageFailure("userinfo", name)
+			}
+		}
+		for _, name := range p.UserInfoClaims {
+			if id.sources[name] != Missing {
+				continue
+			}
+			if raw := fields[name]; raw != nil && string(raw) != "null" {
+				id.Claims[name] = raw
+				id.sources[name] = UserInfo
+			}
+		}
+	}
+	for _, name := range tokenOverage {
+		if id.sources[name] == Missing {
+			return Identity{}, p.overageFailure("verify", name)
 		}
 	}
 	return id, nil

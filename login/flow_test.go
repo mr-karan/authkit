@@ -575,3 +575,115 @@ func TestUserInfoClaims(t *testing.T) {
 		}
 	})
 }
+
+func TestClaimOverage(t *testing.T) {
+	overage := map[string]any{
+		"_claim_names": map[string]string{"groups": "src1"},
+		"_claim_sources": map[string]any{
+			"src1": map[string]string{"endpoint": "https://directory.example/groups"},
+		},
+	}
+
+	t.Run("id token overage fails with typed reason", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"groups"}
+		c := newClient(t, i.Config())
+
+		_, clear, err := c.Finish(t.Context(), "test", begin(t, c, i, overage))
+		if clear == nil || clear.MaxAge != -1 {
+			t.Fatal("cookie not cleared")
+		}
+		var f *login.Failure
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" || f.Field != "groups" {
+			t.Fatalf("got %v, want Denied verify claim_overage groups", err)
+		}
+	})
+
+	t.Run("claim_sources without claim_names fails when requested claim missing", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"groups"}
+		c := newClient(t, i.Config())
+
+		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{
+			"_claim_sources": map[string]any{
+				"src1": map[string]string{"endpoint": "https://directory.example/groups"},
+			},
+		}))
+		var f *login.Failure
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" {
+			t.Fatalf("got %v, want Denied verify claim_overage", err)
+		}
+	})
+
+	t.Run("unrequested overaged claim is ignored", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"hd"}
+		c := newClient(t, i.Config())
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{
+			"hd":           "example.org",
+			"_claim_names": map[string]string{"groups": "src1"},
+			"_claim_sources": map[string]any{
+				"src1": map[string]string{"endpoint": "https://directory.example/groups"},
+			},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hd, ok := res.Identity.TokenString("hd"); !ok || hd != "example.org" {
+			t.Fatal("lost hd claim")
+		}
+	})
+
+	t.Run("userinfo can satisfy id token overage when configured", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"groups"}
+		i.Provider.UserInfoClaims = []string{"groups"}
+		i.SetUserInfo(map[string]any{
+			"sub":    "person-1",
+			"groups": []string{"team-a-admin"},
+		})
+		c := newClient(t, i.Config())
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, overage))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if groups, ok := res.Identity.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"team-a-admin"}) || res.Identity.Source("groups") != login.UserInfo {
+			t.Fatalf("got (%v, %v) source=%v", groups, ok, res.Identity.Source("groups"))
+		}
+	})
+
+	t.Run("userinfo omitting groups still fails id token overage", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"groups"}
+		i.Provider.UserInfoClaims = []string{"groups"}
+		i.SetUserInfo(map[string]any{"sub": "person-1"})
+		c := newClient(t, i.Config())
+
+		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, overage))
+		var f *login.Failure
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" || f.Field != "groups" {
+			t.Fatalf("got %v, want Denied verify claim_overage groups", err)
+		}
+	})
+
+	t.Run("userinfo overage fails with userinfo stage", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.UserInfoClaims = []string{"groups"}
+		i.SetUserInfo(map[string]any{
+			"sub":          "person-1",
+			"_claim_names": map[string]string{"groups": "src1"},
+			"_claim_sources": map[string]any{
+				"src1": map[string]string{"endpoint": "https://directory.example/groups"},
+			},
+		})
+		c := newClient(t, i.Config())
+
+		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		var f *login.Failure
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "userinfo" || f.Reason != "claim_overage" || f.Field != "groups" {
+			t.Fatalf("got %v, want Denied userinfo claim_overage groups", err)
+		}
+	})
+}

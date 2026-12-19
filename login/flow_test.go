@@ -124,6 +124,8 @@ func TestRefusedAudiences(t *testing.T) {
 		{"count capped", many, many[1:6]},
 		{"long value truncated", []string{client, strings.Repeat("a", 1000)}, []string{strings.Repeat("a", 128)}},
 		{"split rune dropped", []string{client, strings.Repeat("€", 100)}, []string{strings.Repeat("€", 42)}},
+		{"non-printable replaced", []string{client, "a\nb\x1b[0m\u202ec\u00a0d"}, []string{"a\ufffdb\ufffd[0m\ufffdc\ufffdd"}},
+		{"cap after replacement", []string{client, strings.Repeat("a", 127) + "\n"}, []string{strings.Repeat("a", 127)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"aud": tc.aud, "azp": client}))

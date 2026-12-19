@@ -169,7 +169,7 @@ func (p *provider) refusedAudiences(auds []string) []string {
 		if len(aud) > maxAudienceBytes {
 			aud = strings.ToValidUTF8(aud[:maxAudienceBytes], "")
 		}
-		refused = append(refused, aud)
+		refused = append(refused, strings.Clone(aud))
 		if len(refused) == maxAudiences {
 			break
 		}

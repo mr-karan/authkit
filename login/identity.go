@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/mail"
 	"regexp"
 	"slices"
@@ -109,6 +110,28 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 		return nil, false
 	}
 	return id.ClaimStrings(name)
+}
+
+// ClaimKeys reads the member names of a JSON object from a selected ID token
+// or UserInfo claim, for providers that send groups or roles as an object
+// keyed by name. It ignores member values and returns the names sorted. An
+// empty object returns an empty slice and true; missing, null, or non-object
+// values and objects with an empty name return nil and false. To require the
+// signed ID token, also check Source(name) == IDToken.
+func (id Identity) ClaimKeys(name string) ([]string, bool) {
+	if id.Source(name) == Missing {
+		return nil, false
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(id.Claims[name], &members) != nil || members == nil {
+		return nil, false
+	}
+	if _, ok := members[""]; ok {
+		return nil, false
+	}
+	keys := slices.AppendSeq(make([]string, 0, len(members)), maps.Keys(members))
+	slices.Sort(keys)
+	return keys, true
 }
 
 var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)

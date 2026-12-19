@@ -3,6 +3,7 @@ package login_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -469,6 +470,48 @@ func TestTokenStrings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClaimKeys(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.TokenClaims = []string{"roles"}
+	c := newClient(t, i.Config())
+
+	for _, tc := range []struct {
+		name   string
+		claims map[string]any
+		want   []string
+		ok     bool
+	}{
+		{"keys sorted", map[string]any{"roles": json.RawMessage(`{"oncall":{"7":"example.org"},"admin":{"7":"example.org"}}`)}, []string{"admin", "oncall"}, true},
+		{"values of any shape", map[string]any{"roles": json.RawMessage(`{"a":null,"b":[1],"c":"x","d":2,"e":true,"f":{}}`)}, []string{"a", "b", "c", "d", "e", "f"}, true},
+		{"empty object", map[string]any{"roles": map[string]any{}}, []string{}, true},
+		{"missing", nil, nil, false},
+		{"null claim", map[string]any{"roles": nil}, nil, false},
+		{"array", map[string]any{"roles": []string{"admin"}}, nil, false},
+		{"string", map[string]any{"roles": "admin"}, nil, false},
+		{"number", map[string]any{"roles": 42}, nil, false},
+		{"boolean", map[string]any{"roles": true}, nil, false},
+		{"empty name", map[string]any{"roles": map[string]any{"": map[string]any{}, "admin": map[string]any{}}}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.claims))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := res.Identity.ClaimKeys("roles")
+			if ok != tc.ok || !slices.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
+				t.Fatalf("ClaimKeys() = (%#v, %v), want (%#v, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	t.Run("claim without a verified source", func(t *testing.T) {
+		id := login.Identity{Claims: map[string]json.RawMessage{"roles": json.RawMessage(`{"admin":{}}`)}}
+		if got, ok := id.ClaimKeys("roles"); ok || got != nil {
+			t.Fatalf("ClaimKeys() = (%#v, %v), want (nil, false)", got, ok)
+		}
+	})
 }
 
 func TestUserInfoClaims(t *testing.T) {

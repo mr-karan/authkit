@@ -26,8 +26,6 @@ type Failure struct {
 	Audiences []string
 }
 
-const maxAudiences, maxAudienceBytes = 5, 128
-
 func (f *Failure) Error() string {
 	msg := "authkit: " + f.Stage + ": " + f.Reason
 	if f.Provider != "" {

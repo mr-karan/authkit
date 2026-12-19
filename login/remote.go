@@ -138,19 +138,7 @@ func (p *provider) exchange(ctx context.Context, s *discoveredState, code string
 	if a.Nonce == "" || subtle.ConstantTimeCompare([]byte(a.Nonce), []byte(t.Nonce)) != 1 {
 		return Identity{}, p.fail(Denied, "verify", "nonce_invalid")
 	}
-	var refused []string
-	for _, aud := range t.Audience {
-		if aud == p.ClientID || slices.Contains(p.TrustedAudiences, aud) {
-			continue
-		}
-		if len(aud) > maxAudienceBytes {
-			aud = strings.ToValidUTF8(aud[:maxAudienceBytes], "")
-		}
-		if refused = append(refused, aud); len(refused) == maxAudiences {
-			break
-		}
-	}
-	if refused != nil {
+	if refused := p.refusedAudiences(t.Audience); refused != nil {
 		f := p.fail(Denied, "verify", "audience_invalid")
 		f.Audiences = refused
 		return Identity{}, f
@@ -166,4 +154,23 @@ func (p *provider) exchange(ctx context.Context, s *discoveredState, code string
 		}
 	}
 	return p.identity(ctx, s, t.Subject, claims, tok)
+}
+
+const maxAudiences, maxAudienceBytes = 5, 128
+
+func (p *provider) refusedAudiences(auds []string) []string {
+	var refused []string
+	for _, aud := range auds {
+		if aud == p.ClientID || slices.Contains(p.TrustedAudiences, aud) {
+			continue
+		}
+		if len(aud) > maxAudienceBytes {
+			aud = strings.ToValidUTF8(aud[:maxAudienceBytes], "")
+		}
+		refused = append(refused, aud)
+		if len(refused) == maxAudiences {
+			break
+		}
+	}
+	return refused
 }

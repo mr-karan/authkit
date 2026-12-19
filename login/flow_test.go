@@ -104,6 +104,59 @@ func TestVerifiedClaims(t *testing.T) {
 	}
 }
 
+func TestRefusedAudiences(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.TrustedAudiences = []string{"trusted"}
+	c := newClient(t, i.Config())
+	client := i.Provider.ClientID
+	many := []string{client}
+	for n := range 8 {
+		many = append(many, fmt.Sprintf("extra-%d", n))
+	}
+	for _, tc := range []struct {
+		name string
+		aud  []string
+		want []string
+	}{
+		{"one unknown", []string{client, "unknown"}, []string{"unknown"}},
+		{"only unknown values", []string{"first", client, "second"}, []string{"first", "second"}},
+		{"trusted value omitted", []string{"trusted", client, "unknown"}, []string{"unknown"}},
+		{"count capped", many, many[1:6]},
+		{"long value truncated", []string{client, strings.Repeat("a", 1000)}, []string{strings.Repeat("a", 128)}},
+		{"split rune dropped", []string{client, strings.Repeat("€", 100)}, []string{strings.Repeat("€", 42)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"aud": tc.aud, "azp": client}))
+			var f *login.Failure
+			if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "audience_invalid" {
+				t.Fatalf("got %v, want Denied verify audience_invalid", err)
+			}
+			if !slices.Equal(f.Audiences, tc.want) {
+				t.Fatalf("got %q, want %q", f.Audiences, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		claims map[string]any
+	}{
+		{"client missing", map[string]any{"aud": "unknown"}},
+		{"nonce mismatch", map[string]any{"aud": []string{client, "unknown"}, "azp": client, "nonce": "other"}},
+		{"wrong azp", map[string]any{"aud": []string{client, "trusted"}, "azp": "trusted"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.claims))
+			var f *login.Failure
+			if !errors.As(err, &f) || f.Kind != login.Denied || f.Reason == "audience_invalid" {
+				t.Fatalf("got %v, want another denial", err)
+			}
+			if f.Audiences != nil {
+				t.Fatalf("got audiences %q, want none", f.Audiences)
+			}
+		})
+	}
+}
+
 func TestCallbackBinding(t *testing.T) {
 	i := logintest.New(t)
 	c := newClient(t, i.Config())

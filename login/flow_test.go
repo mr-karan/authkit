@@ -514,6 +514,70 @@ func TestClaimKeys(t *testing.T) {
 	})
 }
 
+func TestObjectClaimSelection(t *testing.T) {
+	tokenRoles := map[string]any{"oncall": map[string]string{"7": "example.org"}, "admin": map[string]string{"7": "example.org"}}
+	infoRoles := map[string]any{"viewer": map[string]string{"7": "example.org"}}
+	overage := map[string]any{
+		"_claim_names": map[string]string{"roles": "src1"},
+		"_claim_sources": map[string]any{
+			"src1": map[string]string{"endpoint": "https://directory.example/roles"},
+		},
+	}
+	keys := func(t *testing.T, id login.Identity, want []string, source login.Source) {
+		t.Helper()
+		if got, ok := id.ClaimKeys("roles"); !ok || !slices.Equal(got, want) || id.Source("roles") != source {
+			t.Fatalf("ClaimKeys(roles) = (%v, %v) source=%v, want %v from %v", got, ok, id.Source("roles"), want, source)
+		}
+	}
+
+	t.Run("id token first then userinfo fallback", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"roles"}
+		i.Provider.UserInfoClaims = []string{"roles"}
+		i.SetUserInfo(map[string]any{"sub": "person-1", "roles": infoRoles})
+		c := newClient(t, i.Config())
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"roles": tokenRoles}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys(t, res.Identity, []string{"admin", "oncall"}, login.IDToken)
+
+		res, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys(t, res.Identity, []string{"viewer"}, login.UserInfo)
+	})
+
+	t.Run("userinfo only", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.UserInfoClaims = []string{"roles"}
+		i.SetUserInfo(map[string]any{"sub": "person-1", "roles": infoRoles})
+		c := newClient(t, i.Config())
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys(t, res.Identity, []string{"viewer"}, login.UserInfo)
+	})
+
+	t.Run("userinfo satisfies id token overage", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"roles"}
+		i.Provider.UserInfoClaims = []string{"roles"}
+		i.SetUserInfo(map[string]any{"sub": "person-1", "roles": infoRoles})
+		c := newClient(t, i.Config())
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, overage))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys(t, res.Identity, []string{"viewer"}, login.UserInfo)
+	})
+}
+
 func TestUserInfoClaims(t *testing.T) {
 	t.Run("userinfo only without email lookup", func(t *testing.T) {
 		i := logintest.New(t)

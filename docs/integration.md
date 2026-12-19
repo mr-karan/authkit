@@ -99,7 +99,7 @@ When `Provider.UserInfo` triggers an email lookup, UserInfo must match the token
 
 ## Handle failures
 
-Use `errors.As(err, &failure)` with `var failure *login.Failure`. Log the controlled stage, reason, provider key and HTTP status. Avoid printing request URLs, headers, raw identity data or an arbitrary error from your account store.
+Use `errors.As(err, &failure)` with `var failure *login.Failure`. Log the controlled stage, reason, provider key and HTTP status. For `audience_invalid`, also log `Audiences`, the ID token `aud` values that are neither `ClientID` nor in `TrustedAudiences`. It holds at most 5 values of at most 128 bytes each. A token whose `aud` omits `ClientID` fails earlier as `invalid_token` and reports no audiences. Avoid printing request URLs, headers, raw identity data or an arbitrary error from your account store.
 
 | Kind | Suggested response |
 | --- | --- |

@@ -134,13 +134,17 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 			}
 		}
 	}
+	s, err := p.ready(ctx)
+	if err != nil {
+		return Start{}, err
+	}
 	next := p.Fallback
 	if query, err := url.ParseQuery(r.RawQuery); err == nil && len(query["next"]) == 1 {
 		next = p.destination(query.Get("next"))
 	}
 	now := c.clock()
 	a := Attempt{
-		Fingerprint: p.fingerprint,
+		Fingerprint: s.fingerprint,
 		CallbackURL: p.CallbackURL,
 		Nonce:       random(),
 		Verifier:    oauth2.GenerateVerifier(),
@@ -154,7 +158,7 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 		return Start{}, p.fail(Unavailable, "store", "store_down")
 	}
 	return Start{
-		URL: p.oauth.AuthCodeURL(state,
+		URL: s.oauth.AuthCodeURL(state,
 			oidc.Nonce(a.Nonce),
 			oauth2.S256ChallengeOption(a.Verifier)),
 		Cookie: cookie,
@@ -188,7 +192,11 @@ func (c *Client) Finish(ctx context.Context, key string, r Request) (Result, *ht
 	if !ok || r.Method != http.MethodGet || r.EscapedPath != p.LocalCallbackPath {
 		return Result{}, nil, p.fail(Denied, "callback", "invalid_callback")
 	}
-	if (p.responseIssuer || q.Has("iss")) && q.Get("iss") != p.Issuer {
+	s, err := p.ready(ctx)
+	if err != nil {
+		return Result{}, nil, err
+	}
+	if (s.responseIssuer || q.Has("iss")) && q.Get("iss") != p.Issuer {
 		return Result{}, nil, p.fail(Denied, "callback", "wrong_issuer")
 	}
 	state := q.Get("state")
@@ -212,13 +220,13 @@ func (c *Client) Finish(ctx context.Context, key string, r Request) (Result, *ht
 	if !found || !a.Expires.After(c.clock()) {
 		return Result{}, clear, p.fail(Denied, "callback", "state_invalid")
 	}
-	if a.Fingerprint != p.fingerprint || a.CallbackURL != p.CallbackURL {
+	if a.Fingerprint != s.fingerprint || a.CallbackURL != p.CallbackURL {
 		return Result{}, clear, p.fail(Denied, "callback", "config_changed")
 	}
 	if q.Has("error") {
 		return Result{}, clear, p.remoteFailure("callback", q.Get("error"), 0)
 	}
-	id, err := p.exchange(ctx, q.Get("code"), a)
+	id, err := p.exchange(ctx, s, q.Get("code"), a)
 	if err != nil {
 		return Result{}, clear, err
 	}

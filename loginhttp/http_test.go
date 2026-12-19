@@ -2,6 +2,7 @@ package loginhttp_test
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -171,5 +172,66 @@ func TestTwoClients(t *testing.T) {
 	}
 	if first != http.StatusSeeOther || second != http.StatusForbidden || count.Load() != 1 || i.Exchanges() != 1 {
 		t.Fatal("expected a single accepted callback")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestLazyDiscoveryHandlers(t *testing.T) {
+	i := logintest.New(t)
+	cfg := i.Config()
+	cfg.LazyDiscovery = true
+	base := cfg.Transport
+	var down atomic.Bool
+	down.Store(true)
+	cfg.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/.well-known/openid-configuration" && down.Load() {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader("down")),
+			}, nil
+		}
+		return base.RoundTrip(r)
+	})
+	store, _ := attempt.NewMemory(4)
+	c, err := login.New(t.Context(), cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastErr error
+	start, callback, err := loginhttp.New(c).Handlers(
+		"test",
+		func(http.ResponseWriter, *http.Request, login.Identity) error { return nil },
+		func(w http.ResponseWriter, _ *http.Request, err error) {
+			lastErr = err
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	start(w, httptest.NewRequest(http.MethodGet, "/login", nil))
+	var f *login.Failure
+	if w.Code != http.StatusServiceUnavailable || !errors.As(lastErr, &f) || f.Kind != login.Unavailable || f.Stage != "discovery" {
+		t.Fatalf("while down: code=%d err=%v", w.Code, lastErr)
+	}
+
+	down.Store(false)
+	w = httptest.NewRecorder()
+	start(w, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("after recovery: start code=%d", w.Code)
+	}
+	r := httptest.NewRequest(http.MethodGet, i.Authorize(t, w.Header().Get("Location"), nil), nil)
+	r.AddCookie(w.Result().Cookies()[0])
+	cb := httptest.NewRecorder()
+	callback(cb, r)
+	if cb.Code != http.StatusSeeOther || cb.Header().Get("Location") != "/" {
+		t.Fatalf("after recovery: callback code=%d loc=%q", cb.Code, cb.Header().Get("Location"))
 	}
 }

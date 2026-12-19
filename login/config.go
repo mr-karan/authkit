@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -20,12 +22,15 @@ import (
 
 // Config is read once by New. Transport can supply custom TLS roots. It must
 // be safe for concurrent use. Timeout defaults to ten seconds per provider flow.
+// Set LazyDiscovery to allow New to succeed while an issuer is temporarily
+// unreachable; discovery then runs on demand during Begin or Finish.
 type Config struct {
 	CookiePrefix      string
 	Providers         []Provider
 	Transport         http.RoundTripper
 	Timeout           time.Duration
 	AllowLoopbackHTTP bool // development only
+	LazyDiscovery     bool // defer discovery until first Begin or Finish
 }
 
 // Auth describes how the client authenticates at the token endpoint.
@@ -63,16 +68,30 @@ type Provider struct {
 	AllowStringEmailVerified            bool
 }
 
+type discoveredState struct {
+	responseIssuer bool
+	fingerprint    [32]byte
+	oauth          *oauth2.Config
+	provider       *oidc.Provider
+	verifier       *oidc.IDTokenVerifier
+}
+
+type discoveryAttempt struct {
+	done  chan struct{}
+	state *discoveredState
+	err   error
+}
+
 type provider struct {
 	Provider
-	secure, responseIssuer bool
-	fingerprint            [32]byte
-	oauth                  *oauth2.Config
-	discovered             *oidc.Provider
-	verifier               *oidc.IDTokenVerifier
-	timeout                time.Duration
-	transport              http.RoundTripper
-	clock                  func() time.Time
+	secure        bool
+	allowLoopback bool
+	timeout       time.Duration
+	transport     http.RoundTripper
+	clock         func() time.Time
+	state         atomic.Pointer[discoveredState]
+	discoverMu    sync.Mutex
+	inflight      *discoveryAttempt
 }
 
 var label = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
@@ -190,7 +209,8 @@ func invalid(key, field string) *Failure {
 	return &Failure{Kind: Misconfigured, Stage: "config", Reason: "invalid_config", Provider: key, Field: field}
 }
 
-// New validates every registration before discovering providers. It returns
+// New validates every registration before discovering providers. Unless
+// Config.LazyDiscovery is set, it discovers every provider eagerly and returns
 // no partial client if discovery fails. Reconstruct the client to reload config.
 func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 	if store == nil {
@@ -227,7 +247,13 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 		reg.TokenClaims = slices.Clone(reg.TokenClaims)
 		reg.UserInfoClaims = slices.Clone(reg.UserInfoClaims)
 		reg.Scopes = slices.Clone(reg.Scopes)
-		p := &provider{Provider: reg, timeout: cfg.Timeout, transport: cfg.Transport, clock: c.clock}
+		p := &provider{
+			Provider:      reg,
+			allowLoopback: cfg.AllowLoopbackHTTP,
+			timeout:       cfg.Timeout,
+			transport:     cfg.Transport,
+			clock:         c.clock,
+		}
 		if field := p.validate(cfg.AllowLoopbackHTTP); field != "" {
 			return nil, invalid(reg.Key, field)
 		}
@@ -237,15 +263,64 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 		urls[p.CallbackURL], paths[p.LocalCallbackPath] = true, true
 		c.providers[p.Key] = p
 	}
-	for _, reg := range cfg.Providers {
-		if err := c.providers[reg.Key].discover(ctx, cfg.AllowLoopbackHTTP); err != nil {
-			return nil, err
+	if !cfg.LazyDiscovery {
+		for _, reg := range cfg.Providers {
+			if _, err := c.providers[reg.Key].ready(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return c, nil
 }
 
-func (p *provider) discover(ctx context.Context, dev bool) error {
+func (p *provider) ready(ctx context.Context) (*discoveredState, error) {
+	if s := p.state.Load(); s != nil {
+		return s, nil
+	}
+	p.discoverMu.Lock()
+	if s := p.state.Load(); s != nil {
+		p.discoverMu.Unlock()
+		return s, nil
+	}
+	if in := p.inflight; in != nil {
+		p.discoverMu.Unlock()
+		select {
+		case <-in.done:
+			return in.state, in.err
+		case <-ctx.Done():
+			return nil, p.fail(Unavailable, "discovery", "timeout")
+		}
+	}
+	in := &discoveryAttempt{done: make(chan struct{})}
+	p.inflight = in
+	p.discoverMu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			p.discoverMu.Lock()
+			in.err = p.fail(Unavailable, "discovery", "provider_unavailable")
+			p.inflight = nil
+			close(in.done)
+			p.discoverMu.Unlock()
+		}
+	}()
+
+	s, err := p.discover(ctx)
+
+	p.discoverMu.Lock()
+	if err == nil {
+		p.state.Store(s)
+	}
+	in.state, in.err = s, err
+	p.inflight = nil
+	close(in.done)
+	finished = true
+	p.discoverMu.Unlock()
+	return s, err
+}
+
+func (p *provider) discover(ctx context.Context) (*discoveredState, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	call := p.call(false)
@@ -253,9 +328,9 @@ func (p *provider) discover(ctx context.Context, dev bool) error {
 	if err != nil {
 		var mismatch *oidc.IssuerMismatchError
 		if errors.As(err, &mismatch) {
-			return p.fail(Misconfigured, "discovery", "wrong_discovery_issuer")
+			return nil, p.fail(Misconfigured, "discovery", "wrong_discovery_issuer")
 		}
-		return p.requestFailure(ctx, "discovery", call, err)
+		return nil, p.requestFailure(ctx, "discovery", call, err)
 	}
 	var meta struct {
 		Keys          string   `json:"jwks_uri"`
@@ -263,22 +338,22 @@ func (p *provider) discover(ctx context.Context, dev bool) error {
 		RequireIssuer bool     `json:"authorization_response_iss_parameter_supported"`
 	}
 	if d.Claims(&meta) != nil {
-		return invalid(p.Key, "Discovery")
+		return nil, invalid(p.Key, "Discovery")
 	}
 	ep := d.Endpoint()
 	for _, raw := range []string{ep.AuthURL, ep.TokenURL, meta.Keys} {
-		if _, ok := endpoint(raw, dev); !ok {
-			return invalid(p.Key, "DiscoveryEndpoint")
+		if _, ok := endpoint(raw, p.allowLoopback); !ok {
+			return nil, invalid(p.Key, "DiscoveryEndpoint")
 		}
 	}
 	if p.UserInfo != 0 || len(p.UserInfoClaims) > 0 {
-		if _, ok := endpoint(d.UserInfoEndpoint(), dev); !ok {
-			return invalid(p.Key, "UserInfoEndpoint")
+		if _, ok := endpoint(d.UserInfoEndpoint(), p.allowLoopback); !ok {
+			return nil, invalid(p.Key, "UserInfoEndpoint")
 		}
 	}
 	for _, alg := range p.SigningAlgorithms {
 		if len(meta.Algs) > 0 && !slices.Contains(meta.Algs, alg) {
-			return invalid(p.Key, "SigningAlgorithms")
+			return nil, invalid(p.Key, "SigningAlgorithms")
 		}
 	}
 	ep.AuthStyle = oauth2.AuthStyleInParams
@@ -291,18 +366,19 @@ func (p *provider) discover(ctx context.Context, dev bool) error {
 			scopes = append(scopes, s)
 		}
 	}
-	p.oauth = &oauth2.Config{
-		ClientID:     p.ClientID,
-		ClientSecret: p.Auth.secret,
-		Endpoint:     ep,
-		RedirectURL:  p.CallbackURL,
-		Scopes:       scopes,
-	}
-	p.discovered = d
-	p.responseIssuer = meta.RequireIssuer
 	data, _ := json.Marshal(p.Provider) // Auth fields are private. Bind the mode separately.
-	p.fingerprint = digest(string(data), p.Auth.mode, ep.AuthURL, ep.TokenURL, meta.Keys, d.UserInfoEndpoint(), strconv.FormatBool(meta.RequireIssuer))
 	keys := oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), p.call(true).client()), meta.Keys)
-	p.verifier = oidc.NewVerifier(p.Issuer, observedKeys{keys}, &oidc.Config{ClientID: p.ClientID, SupportedSigningAlgs: p.SigningAlgorithms, Now: p.clock})
-	return nil
+	return &discoveredState{
+		responseIssuer: meta.RequireIssuer,
+		fingerprint:    digest(string(data), p.Auth.mode, ep.AuthURL, ep.TokenURL, meta.Keys, d.UserInfoEndpoint(), strconv.FormatBool(meta.RequireIssuer)),
+		oauth: &oauth2.Config{
+			ClientID:     p.ClientID,
+			ClientSecret: p.Auth.secret,
+			Endpoint:     ep,
+			RedirectURL:  p.CallbackURL,
+			Scopes:       scopes,
+		},
+		provider: d,
+		verifier: oidc.NewVerifier(p.Issuer, observedKeys{keys}, &oidc.Config{ClientID: p.ClientID, SupportedSigningAlgs: p.SigningAlgorithms, Now: p.clock}),
+	}, nil
 }

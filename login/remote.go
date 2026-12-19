@@ -98,11 +98,11 @@ func (k observedKeys) VerifySignature(ctx context.Context, raw string) ([]byte, 
 	return data, err
 }
 
-func (p *provider) exchange(ctx context.Context, code string, a Attempt) (Identity, error) {
+func (p *provider) exchange(ctx context.Context, s *discoveredState, code string, a Attempt) (Identity, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	call := p.call(false)
-	tok, err := p.oauth.Exchange(oidc.ClientContext(ctx, call.client()), code, oauth2.VerifierOption(a.Verifier))
+	tok, err := s.oauth.Exchange(oidc.ClientContext(ctx, call.client()), code, oauth2.VerifierOption(a.Verifier))
 	if err != nil {
 		return Identity{}, p.requestFailure(ctx, "exchange", call, err)
 	}
@@ -111,7 +111,7 @@ func (p *provider) exchange(ctx context.Context, code string, a Attempt) (Identi
 		return Identity{}, p.fail(Denied, "exchange", "missing_id_token")
 	}
 	v := new(verification)
-	t, err := p.verifier.Verify(context.WithValue(ctx, verificationKey{}, v), raw)
+	t, err := s.verifier.Verify(context.WithValue(ctx, verificationKey{}, v), raw)
 	if err != nil {
 		var fetch fetchError
 		switch {
@@ -152,5 +152,5 @@ func (p *provider) exchange(ctx context.Context, code string, a Attempt) (Identi
 			return Identity{}, p.fail(Denied, "verify", "party_invalid")
 		}
 	}
-	return p.identity(ctx, t.Subject, claims, tok)
+	return p.identity(ctx, s, t.Subject, claims, tok)
 }

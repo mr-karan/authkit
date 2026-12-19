@@ -236,7 +236,7 @@ func (p *provider) overageFailure(stage, field string) *Failure {
 	return f
 }
 
-func (p *provider) identity(ctx context.Context, sub string, claims map[string]json.RawMessage, tok *oauth2.Token) (Identity, error) {
+func (p *provider) identity(ctx context.Context, s *discoveredState, sub string, claims map[string]json.RawMessage, tok *oauth2.Token) (Identity, error) {
 	id := Identity{
 		Provider: p.Key,
 		Issuer:   p.Issuer,
@@ -283,7 +283,7 @@ func (p *provider) identity(ctx context.Context, sub string, claims map[string]j
 		return id, nil
 	}
 	call := p.call(false)
-	info, err := p.discovered.UserInfo(oidc.ClientContext(ctx, call.client()), oauth2.StaticTokenSource(tok))
+	info, err := s.provider.UserInfo(oidc.ClientContext(ctx, call.client()), oauth2.StaticTokenSource(tok))
 	if err != nil {
 		return Identity{}, p.requestFailure(ctx, "userinfo", call, err)
 	}

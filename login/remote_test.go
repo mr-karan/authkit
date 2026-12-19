@@ -72,8 +72,15 @@ func TestBadSignature(t *testing.T) {
 		return base.RoundTrip(r)
 	})
 	c := newClient(t, cfg)
-	_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
-	failure(t, err, login.Denied, "bad_signature")
+	client := i.Provider.ClientID
+	for _, claims := range []map[string]any{nil, {"aud": []string{client, "unknown"}, "azp": client}} {
+		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, claims))
+		failure(t, err, login.Denied, "bad_signature")
+		var f *login.Failure
+		if errors.As(err, &f) && f.Audiences != nil {
+			t.Fatalf("got audiences %q, want none", f.Audiences)
+		}
+	}
 }
 
 func TestTimeout(t *testing.T) {

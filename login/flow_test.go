@@ -119,7 +119,7 @@ func TestRefusedAudiences(t *testing.T) {
 		want []string
 	}{
 		{"one unknown", []string{client, "unknown"}, []string{"unknown"}},
-		{"only unknown values", []string{"first", client, "second"}, []string{"first", "second"}},
+		{"order kept around client", []string{"first", client, "second"}, []string{"first", "second"}},
 		{"trusted value omitted", []string{"trusted", client, "unknown"}, []string{"unknown"}},
 		{"count capped", many, many[1:6]},
 		{"long value truncated", []string{client, strings.Repeat("a", 1000)}, []string{strings.Repeat("a", 128)}},
@@ -135,6 +135,11 @@ func TestRefusedAudiences(t *testing.T) {
 			}
 			if !slices.Equal(f.Audiences, tc.want) {
 				t.Fatalf("got %q, want %q", f.Audiences, tc.want)
+			}
+			for _, aud := range tc.want {
+				if strings.Contains(err.Error(), aud) {
+					t.Fatalf("error %q contains audience %q", err, aud)
+				}
 			}
 		})
 	}

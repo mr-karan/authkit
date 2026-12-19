@@ -69,6 +69,7 @@ The [complete example test](../examples/web/main_test.go) also uses a cookie jar
 | Missing verification | Return email without `email_verified`, with UserInfo disabled | `VerifiedEmail` returns false |
 | Profile mismatch | Set `issuer.Provider.UserInfo` before `Config()`, then use `issuer.SetUserInfo` with another `sub` | Callback fails |
 | UserInfo extra claims | Set `issuer.Provider.UserInfoClaims = []string{"groups"}` and populate `issuer.SetUserInfo` | `ClaimStrings("groups")` succeeds, `TokenStrings("groups")` returns false, `Source("groups") == login.UserInfo` |
+| Wrong claim shape | Return `roles` as an array to an app that reads it with `ClaimKeys` | `ClaimKeys("roles")` returns false and admission denies the login |
 | Claim overage | Return `_claim_names` / `_claim_sources` for a requested claim such as `groups` | Callback fails with `login.Denied`, `Reason: "claim_overage"`, `Field: "groups"` |
 | Rejected account | Have your sign-in hook return an error | No authenticated cookie and no success redirect |
 

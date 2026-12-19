@@ -75,6 +75,8 @@ For organization or team membership, follow your provider's rules. A company ema
 - Use `id.TokenString("hd")` or `id.TokenStrings("groups")` when the claim must come from the signed ID token (`id.Source(name) == login.IDToken`). A UserInfo field never satisfies `TokenString` or `TokenStrings`.
 - Use `id.ClaimString(name)` or `id.ClaimStrings("groups")` when you also configured `UserInfoClaims` so an IdP that omits `groups` from the ID token can supply them from UserInfo. Check `id.Source("groups")` if you need to distinguish `login.IDToken` from `login.UserInfo`.
 - Both `TokenStrings` and `ClaimStrings` return `([]string{}, true)` for an explicit JSON `[]` and `(nil, false)` for missing, `null`, non-array, non-string, `null`-element or empty-string-element values.
+- Some providers send groups or roles as a JSON object keyed by name, for example `{"oncall":{"7":"example.org"},"admin":{"7":"example.org"}}`. Use `id.ClaimKeys("roles")` to read the names. It ignores the values and sorts the names, so the example returns `[]string{"admin", "oncall"}`. Like `ClaimStrings`, it accepts the claim from the ID token or UserInfo. When the claim must come from the signed ID token, also check `id.Source("roles") == login.IDToken`.
+- `ClaimKeys` returns `([]string{}, true)` for an explicit JSON `{}` and `(nil, false)` for missing, `null`, or non-object values, and for an object with an empty name. It never reads an array, so pick `ClaimStrings` or `ClaimKeys` to match your provider.
 - `id.Claims` holds only requested `TokenClaims` and `UserInfoClaims` as raw JSON for application-specific types. Never trust profile text as HTML.
 
 ### UserInfo, extra claims and overage

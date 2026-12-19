@@ -1,7 +1,9 @@
 package login_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -103,5 +105,40 @@ func TestChangedRegistration(t *testing.T) {
 	failure(t, err, login.Denied, "config_changed")
 	if i.Exchanges() != 0 {
 		t.Fatal("exchanged despite registration change")
+	}
+}
+
+func TestUserInfoClaimsRequiresEndpoint(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.UserInfoClaims = []string{"groups"}
+	cfg := i.Config()
+	base := cfg.Transport
+	cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err != nil || r.URL.Path != "/.well-known/openid-configuration" {
+			return resp, err
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			return nil, err
+		}
+		delete(doc, "userinfo_endpoint")
+		out, err := json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(out))
+		return resp, nil
+	})
+	m, _ := attempt.NewMemory(1)
+	_, err := login.New(t.Context(), cfg, m)
+	var f *login.Failure
+	if !errors.As(err, &f) || f.Kind != login.Misconfigured || f.Field != "UserInfoEndpoint" {
+		t.Fatalf("got %v, want Misconfigured UserInfoEndpoint", err)
 	}
 }

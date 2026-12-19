@@ -437,3 +437,141 @@ func TestTokenStrings(t *testing.T) {
 		})
 	}
 }
+
+func TestUserInfoClaims(t *testing.T) {
+	t.Run("userinfo only without email lookup", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.UserInfoClaims = []string{"groups", "department"}
+		i.SetUserInfo(map[string]any{
+			"sub":        "person-1",
+			"groups":     []string{"team-a-admin", "team-b-member"},
+			"department": "platform",
+			"extra":      "ignored",
+		})
+		c := newClient(t, i.Config())
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{
+			"email":          "user@example.org",
+			"email_verified": true,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := res.Identity
+		if groups, ok := id.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"team-a-admin", "team-b-member"}) {
+			t.Fatalf("ClaimStrings(groups) = (%v, %v)", groups, ok)
+		}
+		if id.Source("groups") != login.UserInfo {
+			t.Fatalf("Source(groups) = %v, want UserInfo", id.Source("groups"))
+		}
+		if _, ok := id.TokenStrings("groups"); ok {
+			t.Fatal("UserInfo groups satisfied TokenStrings")
+		}
+		if dept, ok := id.ClaimString("department"); !ok || dept != "platform" || id.Source("department") != login.UserInfo {
+			t.Fatalf("ClaimString(department) = (%q, %v)", dept, ok)
+		}
+		if _, ok := id.TokenString("department"); ok {
+			t.Fatal("UserInfo department satisfied TokenString")
+		}
+		if _, ok := id.Claims["extra"]; ok {
+			t.Fatal("unrequested UserInfo claim leaked")
+		}
+		if email, ok := id.VerifiedEmail(); !ok || email != "user@example.org" || id.Source("email") != login.IDToken {
+			t.Fatal("ID token email clobbered by UserInfoClaims lookup")
+		}
+	})
+
+	t.Run("token first then userinfo fallback", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.TokenClaims = []string{"groups"}
+		i.Provider.UserInfoClaims = []string{"groups"}
+		i.SetUserInfo(map[string]any{
+			"sub":    "person-1",
+			"groups": []string{"from-userinfo"},
+		})
+		cfg := i.Config()
+		base := cfg.Transport
+		var userInfoCalls atomic.Int32
+		cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/userinfo" {
+				userInfoCalls.Add(1)
+			}
+			return base.RoundTrip(r)
+		})
+		c := newClient(t, cfg)
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"groups": []string{"from-token"}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if userInfoCalls.Load() != 0 {
+			t.Fatalf("called UserInfo %d times when ID token already had groups", userInfoCalls.Load())
+		}
+		if groups, ok := res.Identity.TokenStrings("groups"); !ok || !slices.Equal(groups, []string{"from-token"}) {
+			t.Fatalf("TokenStrings(groups) = (%v, %v)", groups, ok)
+		}
+		if groups, ok := res.Identity.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"from-token"}) || res.Identity.Source("groups") != login.IDToken {
+			t.Fatalf("ClaimStrings(groups) = (%v, %v) source=%v", groups, ok, res.Identity.Source("groups"))
+		}
+
+		res, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if userInfoCalls.Load() != 1 {
+			t.Fatalf("UserInfo calls = %d, want 1", userInfoCalls.Load())
+		}
+		if groups, ok := res.Identity.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"from-userinfo"}) || res.Identity.Source("groups") != login.UserInfo {
+			t.Fatalf("fallback ClaimStrings(groups) = (%v, %v) source=%v", groups, ok, res.Identity.Source("groups"))
+		}
+		if _, ok := res.Identity.TokenStrings("groups"); ok {
+			t.Fatal("fallback UserInfo claim satisfied TokenStrings")
+		}
+	})
+
+	t.Run("single call for email and claims while preserving explicit false", func(t *testing.T) {
+		i := logintest.New(t)
+		i.Provider.UserInfo = login.WhenEmailMissing
+		i.Provider.UserInfoClaims = []string{"groups"}
+		i.SetUserInfo(map[string]any{
+			"sub":            "person-1",
+			"email":          "user@example.org",
+			"email_verified": true,
+			"groups":         []string{"team-a"},
+		})
+		cfg := i.Config()
+		base := cfg.Transport
+		var userInfoCalls atomic.Int32
+		cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/userinfo" {
+				userInfoCalls.Add(1)
+			}
+			return base.RoundTrip(r)
+		})
+		c := newClient(t, cfg)
+
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if userInfoCalls.Load() != 1 {
+			t.Fatalf("UserInfo calls = %d, want 1", userInfoCalls.Load())
+		}
+		if email, ok := res.Identity.VerifiedEmail(); !ok || email != "user@example.org" {
+			t.Fatal("missing email from combined UserInfo lookup")
+		}
+		if groups, ok := res.Identity.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"team-a"}) {
+			t.Fatal("missing groups from combined UserInfo lookup")
+		}
+
+		res, _, err = c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"email": "user@example.org", "email_verified": false}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Identity.EmailVerified == nil || *res.Identity.EmailVerified {
+			t.Fatal("UserInfoClaims upgraded explicit false email_verified")
+		}
+		if groups, ok := res.Identity.ClaimStrings("groups"); !ok || !slices.Equal(groups, []string{"team-a"}) {
+			t.Fatal("missing groups when email_verified was false")
+		}
+	})
+}

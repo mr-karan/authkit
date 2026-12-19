@@ -58,6 +58,7 @@ type Provider struct {
 	Scopes                              []string
 	SigningAlgorithms, TrustedAudiences []string
 	TokenClaims                         []string // additional ID token fields to expose, e.g. hd
+	UserInfoClaims                      []string // additional UserInfo fields to expose when absent from the ID token, e.g. groups
 	UserInfo                            UserInfoMode
 	AllowStringEmailVerified            bool
 }
@@ -169,7 +170,20 @@ func (p *provider) validate(dev bool) string {
 			return "TrustedAudiences"
 		}
 	}
+	for _, name := range p.UserInfoClaims {
+		if name == "" || strings.IndexFunc(name, spaceOrControl) >= 0 || reservedUserInfoClaim(name) {
+			return "UserInfoClaims"
+		}
+	}
 	return ""
+}
+
+func reservedUserInfoClaim(name string) bool {
+	switch name {
+	case "iss", "sub", "email", "email_verified", "_claim_names", "_claim_sources":
+		return true
+	}
+	return false
 }
 
 func invalid(key, field string) *Failure {
@@ -211,6 +225,7 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 		reg.SigningAlgorithms = slices.Clone(reg.SigningAlgorithms)
 		reg.TrustedAudiences = slices.Clone(reg.TrustedAudiences)
 		reg.TokenClaims = slices.Clone(reg.TokenClaims)
+		reg.UserInfoClaims = slices.Clone(reg.UserInfoClaims)
 		reg.Scopes = slices.Clone(reg.Scopes)
 		p := &provider{Provider: reg, timeout: cfg.Timeout, transport: cfg.Transport, clock: c.clock}
 		if field := p.validate(cfg.AllowLoopbackHTTP); field != "" {
@@ -256,7 +271,7 @@ func (p *provider) discover(ctx context.Context, dev bool) error {
 			return invalid(p.Key, "DiscoveryEndpoint")
 		}
 	}
-	if p.UserInfo != 0 {
+	if p.UserInfo != 0 || len(p.UserInfoClaims) > 0 {
 		if _, ok := endpoint(d.UserInfoEndpoint(), dev); !ok {
 			return invalid(p.Key, "UserInfoEndpoint")
 		}

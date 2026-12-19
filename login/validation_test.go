@@ -48,6 +48,14 @@ func TestConfiguration(t *testing.T) {
 		func(p *provider) { p.Auth = ClientSecretBasic("") },
 		func(p *provider) { p.SigningAlgorithms = []string{"HS256"} },
 		func(p *provider) { p.Fallback = "//other.example" },
+		func(p *provider) { p.UserInfoClaims = []string{""} },
+		func(p *provider) { p.UserInfoClaims = []string{"bad name"} },
+		func(p *provider) { p.UserInfoClaims = []string{"email"} },
+		func(p *provider) { p.UserInfoClaims = []string{"email_verified"} },
+		func(p *provider) { p.UserInfoClaims = []string{"sub"} },
+		func(p *provider) { p.UserInfoClaims = []string{"iss"} },
+		func(p *provider) { p.UserInfoClaims = []string{"_claim_names"} },
+		func(p *provider) { p.UserInfoClaims = []string{"_claim_sources"} },
 	} {
 		p := provider{Provider: good}
 		change(&p)

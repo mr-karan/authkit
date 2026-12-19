@@ -33,7 +33,9 @@ const (
 type ExternalID struct{ Issuer, Subject string }
 
 // Identity contains the verified subject and optional profile fields. Only
-// requested ID token fields appear in Claims. EmailVerified is nil if absent.
+// requested TokenClaims and UserInfoClaims appear in Claims; use TokenString or
+// TokenStrings (or check Source) when a signed ID token claim is required.
+// EmailVerified is nil if absent.
 type Identity struct {
 	Provider, Issuer, Subject string
 	Email, Name, Picture      string
@@ -48,10 +50,9 @@ func (id Identity) ExternalID() ExternalID { return ExternalID{id.Issuer, id.Sub
 // Source reports the origin of a claim by its wire name, such as email_verified.
 func (id Identity) Source(field string) Source { return id.sources[field] }
 
-// TokenString reads a nonempty string from the selected ID token claims.
-// Claims sourced from UserInfo never satisfy TokenString.
-func (id Identity) TokenString(name string) (string, bool) {
-	if id.Source(name) != IDToken {
+// ClaimString reads a nonempty string from a selected ID token or UserInfo claim.
+func (id Identity) ClaimString(name string) (string, bool) {
+	if id.Source(name) == Missing {
 		return "", false
 	}
 	var v string
@@ -59,6 +60,15 @@ func (id Identity) TokenString(name string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// TokenString reads a nonempty string from the selected ID token claims.
+// Claims sourced from UserInfo never satisfy TokenString.
+func (id Identity) TokenString(name string) (string, bool) {
+	if id.Source(name) != IDToken {
+		return "", false
+	}
+	return id.ClaimString(name)
 }
 
 func parseStrings(raw json.RawMessage) ([]string, bool) {
@@ -79,6 +89,16 @@ func parseStrings(raw json.RawMessage) ([]string, bool) {
 	return out, true
 }
 
+// ClaimStrings reads an array of nonempty strings from a selected ID token or
+// UserInfo claim. An empty JSON array returns an empty slice and true; missing,
+// null, non-array, or malformed values return nil and false.
+func (id Identity) ClaimStrings(name string) ([]string, bool) {
+	if id.Source(name) == Missing {
+		return nil, false
+	}
+	return parseStrings(id.Claims[name])
+}
+
 // TokenStrings reads an array of nonempty strings from the selected ID token
 // claims. An empty JSON array returns an empty slice and true; missing, null,
 // non-array, UserInfo-sourced, or malformed values return nil and false.
@@ -86,7 +106,7 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 	if id.Source(name) != IDToken {
 		return nil, false
 	}
-	return parseStrings(id.Claims[name])
+	return id.ClaimStrings(name)
 }
 
 var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -189,7 +209,15 @@ func (p *provider) identity(ctx context.Context, sub string, claims map[string]j
 	missing := strings.TrimSpace(id.Email) == ""
 	explicitFalse := id.EmailVerified != nil && !*id.EmailVerified
 	missingFlag := id.EmailVerified == nil && p.UserInfo == WhenEmailOrVerificationMissing
-	if p.UserInfo == UserInfoOff || explicitFalse || !(missing || missingFlag) {
+	needEmail := p.UserInfo != UserInfoOff && !explicitFalse && (missing || missingFlag)
+	needClaims := false
+	for _, name := range p.UserInfoClaims {
+		if id.sources[name] == Missing {
+			needClaims = true
+			break
+		}
+	}
+	if !needEmail && !needClaims {
 		return id, nil
 	}
 	call := p.call(false)
@@ -201,14 +229,28 @@ func (p *provider) identity(ctx context.Context, sub string, claims map[string]j
 		return Identity{}, p.fail(Denied, "userinfo", "subject_mismatch")
 	}
 	var fields map[string]json.RawMessage
-	old := id.Email
-	// UserInfo must supply the whole email pair. Never inherit either half.
-	id.Email = ""
-	if info.Claims(&fields) != nil || !p.profile(&id, fields, UserInfo) {
+	if info.Claims(&fields) != nil {
 		return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
 	}
-	if strings.TrimSpace(id.Email) == "" || !missing && old != id.Email {
-		return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+	if needEmail {
+		old := id.Email
+		// UserInfo must supply the whole email pair. Never inherit either half.
+		id.Email = ""
+		if !p.profile(&id, fields, UserInfo) {
+			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+		}
+		if strings.TrimSpace(id.Email) == "" || !missing && old != id.Email {
+			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+		}
+	}
+	for _, name := range p.UserInfoClaims {
+		if id.sources[name] != Missing {
+			continue
+		}
+		if raw := fields[name]; raw != nil && string(raw) != "null" {
+			id.Claims[name] = raw
+			id.sources[name] = UserInfo
+		}
 	}
 	return id, nil
 }

@@ -20,9 +20,10 @@ type Failure struct {
 	HTTPStatus                 int
 	// Audiences lists the ID token aud values that are neither ClientID nor in
 	// TrustedAudiences, in token order. It is set only when Reason is
-	// "audience_invalid" and is nil otherwise. It holds at most 5 values, each
-	// cut to at most 128 bytes. The issuer signed them, so quote them when
-	// logging. Error leaves them out.
+	// "audience_invalid" and is nil otherwise. It holds at most 5 values. Each
+	// non-printable rune becomes U+FFFD, then each value is cut to at most 128
+	// bytes. Error leaves them out. Log them with %q or a structured logger so
+	// the values stay distinct.
 	Audiences []string
 }
 

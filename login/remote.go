@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -164,6 +165,7 @@ func (p *provider) refusedAudiences(auds []string) []string {
 		if aud == p.ClientID || slices.Contains(p.TrustedAudiences, aud) {
 			continue
 		}
+		aud = strings.Map(printable, aud)
 		if len(aud) > maxAudienceBytes {
 			aud = strings.ToValidUTF8(aud[:maxAudienceBytes], "")
 		}
@@ -173,4 +175,11 @@ func (p *provider) refusedAudiences(auds []string) []string {
 		}
 	}
 	return refused
+}
+
+func printable(r rune) rune {
+	if unicode.IsPrint(r) {
+		return r
+	}
+	return '\uFFFD'
 }

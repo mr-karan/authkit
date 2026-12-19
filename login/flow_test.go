@@ -484,7 +484,9 @@ func TestClaimKeys(t *testing.T) {
 		ok     bool
 	}{
 		{"keys sorted", map[string]any{"roles": json.RawMessage(`{"oncall":{"7":"example.org"},"admin":{"7":"example.org"}}`)}, []string{"admin", "oncall"}, true},
-		{"values of any shape", map[string]any{"roles": json.RawMessage(`{"a":null,"b":[1],"c":"x","d":2,"e":true,"f":{}}`)}, []string{"a", "b", "c", "d", "e", "f"}, true},
+		{"values other than null or false", map[string]any{"roles": json.RawMessage(`{"a":[1],"b":"x","c":2,"d":true,"e":{},"f":0,"g":"","h":[],"i":{"enabled":false}}`)}, []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}, true},
+		{"repeated name", map[string]any{"roles": json.RawMessage(`{"admin":{},"oncall":{},"admin":{"7":"example.org"}}`)}, []string{"admin", "oncall"}, true},
+		{"names match exactly", map[string]any{"roles": json.RawMessage(`{"admin":{},"Admin":{},"admin ":{},"\u00e9":{},"e\u0301":{}}`)}, []string{"Admin", "admin", "admin ", "e\u0301", "\u00e9"}, true},
 		{"empty object", map[string]any{"roles": map[string]any{}}, []string{}, true},
 		{"missing", nil, nil, false},
 		{"null claim", map[string]any{"roles": nil}, nil, false},

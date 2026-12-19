@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"maps"
 	"net/mail"
 	"regexp"
 	"slices"
@@ -114,24 +113,35 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 
 // ClaimKeys reads the member names of a JSON object from a selected ID token
 // or UserInfo claim, for providers that send groups or roles as an object
-// keyed by name. It ignores member values and returns the names sorted. An
-// empty object returns an empty slice and true; missing, null, or non-object
-// values and objects with an empty name return nil and false. To require the
-// signed ID token, also check Source(name) == IDToken.
+// keyed by name. It returns each name once, sorted, and discards the values.
+// If any value is JSON null or false, it returns nil and false for the whole
+// claim. Every other value keeps its name. An empty object returns an empty
+// slice and true. A missing, null, or non-object claim, or an object with an
+// empty name, returns nil and false. Names match byte for byte, without case
+// folding, Unicode normalization, or trimming. If the provider puts a scope or
+// a deny flag in a value, decode Claims[name] and check the value yourself. To
+// require the signed ID token, also check Source(name) == IDToken.
 func (id Identity) ClaimKeys(name string) ([]string, bool) {
-	if id.Source(name) == Missing {
+	raw := id.Claims[name]
+	if id.Source(name) == Missing || !json.Valid(raw) {
 		return nil, false
 	}
-	var members map[string]json.RawMessage
-	if json.Unmarshal(id.Claims[name], &members) != nil || members == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, _ := dec.Token(); t != json.Delim('{') {
 		return nil, false
 	}
-	if _, ok := members[""]; ok {
-		return nil, false
+	keys := []string{}
+	for dec.More() {
+		t, _ := dec.Token()
+		key, _ := t.(string)
+		var value json.RawMessage
+		if key == "" || dec.Decode(&value) != nil || string(value) == "null" || string(value) == "false" {
+			return nil, false
+		}
+		keys = append(keys, key)
 	}
-	keys := slices.AppendSeq(make([]string, 0, len(members)), maps.Keys(members))
 	slices.Sort(keys)
-	return keys, true
+	return slices.Compact(keys), true
 }
 
 var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)

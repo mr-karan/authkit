@@ -22,10 +22,11 @@ type Failure struct {
 	// Audiences lists the ID token aud values that are neither ClientID nor in
 	// TrustedAudiences, in token order. It is set only when Reason is
 	// "audience_invalid" and is nil otherwise. It holds at most the first 5
-	// refused values, so the token may carry more. Each non-printable rune
-	// becomes U+FFFD, then each value is cut to at most 128 bytes, so a value
-	// may be truncated. Error leaves them out. Log them with %q or a
-	// structured logger so the values stay distinct.
+	// refused values, so the token may carry more. Each non-printable rune,
+	// including non-ASCII spaces and zero-width characters, becomes U+FFFD,
+	// then each value is cut to at most 128 bytes, so a value may be
+	// truncated. Error leaves them out. Log them with %q or a JSON handler so
+	// the values stay distinct.
 	Audiences []string
 }
 

@@ -24,6 +24,10 @@ import (
 // be safe for concurrent use. Timeout defaults to ten seconds per provider flow.
 // Set LazyDiscovery to allow New to succeed while an issuer is temporarily
 // unreachable; discovery then runs on demand during Begin or Finish.
+//
+// CookiePrefix reserves only __Host-<CookiePrefix>-oidc-* cookies (and
+// dev-<CookiePrefix>-oidc-* when AllowLoopbackHTTP is enabled). Applications
+// may safely use __Host-<CookiePrefix>-session for their own session cookie.
 type Config struct {
 	CookiePrefix      string
 	Providers         []Provider

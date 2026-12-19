@@ -4,21 +4,27 @@
 
 ## Choose a provider
 
-Construct one `login.Client` per application at startup. `login.New` validates all registrations before discovery. It fails as a unit if any discovery request fails. Put a deadline on the parent context for the entire startup budget. Each discovery and each callback's provider work has a default 10-second timeout. Set `Config.Timeout` to change it. Rebuild the client to reload metadata.
+Construct one `login.Client` per application at startup. `login.New` validates every registration statically before any network call. By default it discovers every provider eagerly and fails as a unit if any discovery request fails. Put a deadline on the parent context for the entire startup budget.
+
+If your server must start even when the identity provider is temporarily unreachable, set `Config.LazyDiscovery: true`. Static configuration still fails fast in `login.New`, `loginhttp.New(client).Handlers(...)` can be registered immediately, and discovery runs on demand during the first `Begin` or `Finish`. Concurrent discovery requests coalesce into one upstream call and cache the result once discovery succeeds. While the issuer is down, `Begin` and `Finish` return `login.Unavailable` (`Stage: "discovery"`) without writing or consuming pending attempts, and recover automatically on the next request once the issuer returns. The tradeoff is that provider metadata errors (such as `wrong_discovery_issuer` or unsupported signing algorithms) surface on first login rather than at startup.
+
+Each discovery and each callback's provider work has a default 10-second timeout. Set `Config.Timeout` to change it. Rebuild the client to reload configuration or metadata after discovery succeeds.
 
 | Setting | Meaning |
 | --- | --- |
-| `CookiePrefix` | App-specific name. Use 1–63 ASCII letters, digits, underscores, or hyphens, starting with a letter or digit. |
+| `CookiePrefix` | App-specific name. Use 1–63 ASCII letters, digits, underscores, or hyphens, starting with a letter or digit. Reserves only `__Host-<prefix>-oidc-*` (or `dev-<prefix>-oidc-*` under `AllowLoopbackHTTP`). |
+| `LazyDiscovery` | When `true`, defer network discovery from `login.New` until the first `Begin` or `Finish` so startup survives a temporary IdP outage. |
 | `Provider.Key` | Local name with the same syntax as the cookie prefix. Register a separate pair of paths per provider. |
 | `Issuer` | Exact OIDC issuer URL. Keep any path and trailing slash from the provider's metadata. |
 | `ClientID` and `Auth` | Choose `PublicClient()`, `ClientSecretBasic(secret)`, or `ClientSecretPost(secret)`. Read secrets from your application's secret source. |
 | `CallbackURL` | Exact registered URL with a fixed path, no query, and no fragment. Each provider needs a unique callback URL and local path. |
 | `LocalCallbackPath` | Set only if the path reaching the Go handler differs from the public callback path. |
-| `Scopes` | Additional scopes. Authkit always requests `openid`. Request `email` and `profile` when needed. |
+| `Scopes` | Additional scopes. Authkit always requests `openid`. Request `email`, `profile` or `groups` when needed. |
 | `ReturnPrefix` and `Fallback` | Local path boundary and safe default. Use `/` for both to allow any clean local path. |
 | `SigningAlgorithms` | Defaults to RS256. Allowed choices are provider-supported RS256 and ES256. |
 | `TrustedAudiences` | Extra audiences permitted alongside the required client ID. Multiple audiences require a matching authorized party (`azp`). |
-| `TokenClaims` | Extra ID token fields to expose, for example `[]string{"hd", "groups"}`. Request any corresponding scopes as well. |
+| `TokenClaims` | Extra signed ID token fields to expose, for example `[]string{"hd", "groups"}`. Request any corresponding scopes as well. |
+| `UserInfoClaims` | Extra UserInfo fields to expose when missing from the ID token, for example `[]string{"groups"}`. Cannot include reserved fields (`iss`, `sub`, `email`, `email_verified`, `_claim_names`, `_claim_sources`). |
 
 Discovery, token, key and optional UserInfo requests use a bounded HTTP transport. Redirects are refused and responses are limited to 1 MiB. `Config.Transport` accepts an application-owned, concurrency-safe transport, for example one with private CA roots. Signing keys load on demand. An upstream cache hit can succeed during a key endpoint outage.
 
@@ -64,19 +70,28 @@ if !ok || !login.DomainIn(email, allowedDomains) {
 
 `VerifiedEmail` requires explicit verification and a bare address from the same source. `DomainIn` compares full domains case-insensitively. It never expands wildcards or subdomains. An empty list matches nothing. If your policy permits unrestricted domains, express that choice explicitly.
 
-For organization membership, follow your provider's rules. For example, request Google's `hd` via `TokenClaims`, check the configured Google issuer and use `id.TokenString("hd")`. A company email address alone does not prove membership. `id.Claims` contains only selected ID token claims, available as JSON for application-specific types. Never trust profile text as HTML.
+For organization or team membership, follow your provider's rules. A company email address alone does not prove membership.
 
-### UserInfo and email verification
+- Use `id.TokenString("hd")` or `id.TokenStrings("groups")` when the claim must come from the signed ID token (`id.Source(name) == login.IDToken`). A UserInfo field never satisfies `TokenString` or `TokenStrings`.
+- Use `id.ClaimString(name)` or `id.ClaimStrings("groups")` when you also configured `UserInfoClaims` so an IdP that omits `groups` from the ID token can supply them from UserInfo. Check `id.Source("groups")` if you need to distinguish `login.IDToken` from `login.UserInfo`.
+- Both `TokenStrings` and `ClaimStrings` return `([]string{}, true)` for an explicit JSON `[]` and `(nil, false)` for missing, `null`, non-array, non-string, `null`-element or empty-string-element values.
+- `id.Claims` holds only requested `TokenClaims` and `UserInfoClaims` as raw JSON for application-specific types. Never trust profile text as HTML.
 
-`EmailVerified` is a `*bool`. Nil means absent or null. False is an explicit negative and always suppresses fallback. The optional `AllowStringEmailVerified` accepts exact string booleans for providers that require them.
+### UserInfo, extra claims and overage
 
-| `Provider.UserInfo` | When authkit requests a profile |
+`EmailVerified` is a `*bool`. Nil means absent or null. False is an explicit negative and always suppresses email fallback. The optional `AllowStringEmailVerified` accepts exact string booleans for providers that require them.
+
+| `Provider.UserInfo` | When authkit requests email/profile from UserInfo |
 | --- | --- |
-| `login.UserInfoOff` (default) | Never |
+| `login.UserInfoOff` (default) | Never (unless `UserInfoClaims` is set, which reads only the listed extra claims) |
 | `login.WhenEmailMissing` | Email is missing or blank |
 | `login.WhenEmailOrVerificationMissing` | Email is missing or blank, or the verification flag is missing |
 
-UserInfo must match the token subject and return a nonempty email. A conflicting email fails login. Email and its verification flag move together, even when the new flag is nil. Name and picture only fill missing values. `id.Source("email")` reports `login.IDToken`, `login.UserInfo` or `login.Missing`. A requested lookup that fails aborts the callback.
+When `UserInfoClaims` is configured, authkit verifies `userinfo_endpoint` during discovery and calls UserInfo once if any listed claim is still missing after reading `TokenClaims`. Listing a claim in both `TokenClaims` and `UserInfoClaims` prefers the ID token without an extra UserInfo request and falls back to UserInfo only when absent. An ID token claim is never overwritten by UserInfo. When UserInfo is called solely for `UserInfoClaims`, ID token `email` and `email_verified` values (including explicit `false`) are left untouched and UserInfo does not need to return `email`.
+
+When `Provider.UserInfo` triggers an email lookup, UserInfo must match the token subject and return a nonempty email. A conflicting email fails login. Email and its verification flag move together, even when the new flag is nil. Name and picture only fill missing values. `id.Source("email")` reports `login.IDToken`, `login.UserInfo` or `login.Missing`. A requested lookup that fails aborts the callback.
+
+**Claim overage (`_claim_names` / `_claim_sources`).** If an IdP omits a requested `TokenClaims` or `UserInfoClaims` field and signals distributed or aggregated claims via `_claim_names` or `_claim_sources` (for example, when a user exceeds the IdP's group limit), authkit fails the callback with `*login.Failure{Kind: login.Denied, Reason: "claim_overage", Field: "<claim>"}` (`Stage: "verify"` or `"userinfo"`) rather than returning a missing claim that would silently admit nobody. If the claim is also listed in `UserInfoClaims` and UserInfo returns it inline without overage, login succeeds. Overaged claims that your app did not request are ignored.
 
 ## Handle failures
 
@@ -95,7 +110,7 @@ A matching callback spends its attempt before code exchange. A provider rejectio
 
 1. Register a separate HTTPS callback for every issuer. Enforce the public host and TLS at the server or trusted proxy. Authkit never constructs redirect URIs from incoming headers.
 2. If the proxy strips `/app` from `https://example.org/app/callback`, set `LocalCallbackPath: "/callback"`. Use a top-level GET callback. Form POST callbacks are unsupported.
-3. Use a distinct cookie prefix per app. Production login cookies are host-only, Secure, HttpOnly, SameSite=Lax and scoped to `/`. Explicit `AllowLoopbackHTTP` permits HTTP only on localhost, 127.0.0.1 or [::1]. A loopback HTTP callback uses a separate development prefix without Secure.
+3. Use a distinct cookie prefix per app. `login` reserves only `__Host-<CookiePrefix>-oidc-<digest>` in production (and `dev-<CookiePrefix>-oidc-<digest>` when `AllowLoopbackHTTP` is enabled). Your application may safely name its own session cookie `__Host-<CookiePrefix>-session` (with `Secure`, `Path=/`, and no `Domain`, or `dev-<CookiePrefix>-session` over loopback HTTP) without colliding with login cookies or counting toward the four-pending-attempt limit. Production login cookies are host-only, Secure, HttpOnly, SameSite=Lax and scoped to `/`. Explicit `AllowLoopbackHTTP` permits HTTP only on localhost, 127.0.0.1 or [::1].
 4. Configure a hard store capacity and rate-limit starts. A browser presenting four pending login cookies cannot start a fifth. This check cannot limit clients that omit cookies or start concurrently.
-5. Create or rotate the authenticated session after admission. Protect mutations against CSRF. Implement logout, account disablement, revocation and authorization in your app. See [the report example](application-access.md).
+5. Create or rotate the authenticated session after admission. Protect mutations against CSRF. Implement local logout, account disablement, revocation and authorization in your app. RP-initiated IdP logout is permanently out of scope because authkit never retains raw ID tokens. See [the report example](application-access.md).
 6. Redact callback queries and cookies at the app, proxy and telemetry layers. Never log the authorization URL, attempt records, credential material or the full identity. Keep server clocks synchronized.

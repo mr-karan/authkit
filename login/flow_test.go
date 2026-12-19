@@ -314,6 +314,39 @@ func TestLimits(t *testing.T) {
 	failure(t, err, login.Limited, "too_many_attempts")
 }
 
+func TestSessionCookieCoexistence(t *testing.T) {
+	i := logintest.New(t)
+	c := newClient(t, i.Config())
+	session := &http.Cookie{Name: "__Host-test-session", Value: "app-session-value"}
+	r := login.Request{Method: "GET", Cookies: []*http.Cookie{session}}
+	var last login.Start
+	for range 4 {
+		var err error
+		last, err = c.Begin(t.Context(), "test", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last.Cookie.Name == session.Name || !strings.HasPrefix(last.Cookie.Name, "__Host-test-oidc-") {
+			t.Fatalf("unexpected login cookie name %q", last.Cookie.Name)
+		}
+		r.Cookies = append(r.Cookies, last.Cookie)
+	}
+	u, err := url.Parse(i.Authorize(t, last.URL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := login.Request{
+		Method:      "GET",
+		RawQuery:    u.RawQuery,
+		EscapedPath: u.EscapedPath(),
+		Cookies:     []*http.Cookie{session, last.Cookie},
+	}
+	res, clear, err := c.Finish(t.Context(), "test", cb)
+	if err != nil || res.Identity.Subject != "person-1" || clear == nil || clear.Name != last.Cookie.Name {
+		t.Fatalf("Finish with session cookie failed: res=%+v clear=%v err=%v", res, clear, err)
+	}
+}
+
 type badVerifier struct{ login.AttemptStore }
 
 func (b badVerifier) Put(ctx context.Context, key [32]byte, a login.Attempt, now time.Time) error {

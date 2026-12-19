@@ -43,4 +43,4 @@ go test -race -count=1 ./...
 
 ## Limits of the built-in service
 
-The account service does not provide public self-registration, multiple external identities per account, MFA, passkeys, refresh tokens, bearer token issuance, persistent mail retries or a tenant-specific permission model. Existing apps can use individual protocol packages. For stronger authentication requirements, use an appropriate upstream provider and configure its assurance policy.
+The `account` service models one global role per account in its own schema. Per-team, per-tenant and multi-role permission models are permanently out of scope for `account`, as are public self-registration, MFA, passkeys, refresh tokens, bearer token issuance and persistent mail retries. Applications that need per-team roles, custom session stores or their own SQLite/PostgreSQL schema should compose `login`, `loginhttp` and `attempt` directly — that is the intended composition. For stronger authentication requirements, use an appropriate upstream provider and configure its assurance policy.

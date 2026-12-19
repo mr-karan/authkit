@@ -172,8 +172,8 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 
 - **Per-app browser authentication.** Authkit verifies OIDC callbacks and optionally manages local accounts, browser sessions and global roles for one application database.
 - **Application-owned authorization.** Resource ownership, workspace or tenant membership, account linking policies and last-admin safeguards belong in your app. See [protecting a report after sign-in](docs/application-access.md).
-- **No OAuth server or bearer middleware.** Authkit never exposes upstream ID or access tokens and leaves CLI and API token issuance to your application. See [CLI and API access](docs/cli.md).
-- **Built-in account boundaries.** The optional account service does not include public self-registration, MFA, passkeys, multiple external identities per account, durable mail retries or tenant-specific roles. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
+- **No OAuth server, bearer middleware or RP-initiated logout.** Authkit never retains or exposes upstream ID or access tokens. CLI and API token issuance belong in your application (see [CLI and API access](docs/cli.md)). RP-initiated IdP logout (including `id_token_hint`, front-channel and back-channel logout) is permanently out of scope; applications destroy their own local session on logout.
+- **Built-in account boundaries.** The optional `account` service manages one global role per account in its own schema. Per-team, per-tenant and multi-role models, public self-registration, MFA, passkeys, multiple external identities per account and durable mail retries are permanently out of scope for `account`. Applications with per-team roles or their own database schema should compose [`login`](login), [`loginhttp`](loginhttp) and [`attempt`](attempt) directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
 
 ## Before deploying
 
@@ -196,4 +196,8 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 | [Testing](docs/testing.md) | Exercising callbacks, replay protection and key rotation with `logintest`. |
 | [Application access](docs/application-access.md) and [CLI access](docs/cli.md) | Resource-level checks after sign-in and OAuth consent for native CLIs. |
 
-The API is pre-1.0. Pin the module version you test. See [contributing](CONTRIBUTING.md) and the [MIT license](LICENSE).
+## Versioning
+
+Before `v1.0.0`, minor releases (`v0.x.0`) may include breaking API or schema changes, documented in the release notes. Patch releases (`v0.x.y`) are reserved for bug fixes, security fixes and backward-compatible additions. Pin a tagged release in `go.mod` and run your integration suite before upgrading.
+
+See [contributing](CONTRIBUTING.md) and the [MIT license](LICENSE).

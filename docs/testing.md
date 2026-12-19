@@ -68,6 +68,8 @@ The [complete example test](../examples/web/main_test.go) also uses a cookie jar
 | Rotated key | Call `issuer.Rotate(t)` after the first successful verification and start a second login | Both callbacks succeed |
 | Missing verification | Return email without `email_verified`, with UserInfo disabled | `VerifiedEmail` returns false |
 | Profile mismatch | Set `issuer.Provider.UserInfo` before `Config()`, then use `issuer.SetUserInfo` with another `sub` | Callback fails |
+| UserInfo extra claims | Set `issuer.Provider.UserInfoClaims = []string{"groups"}` and populate `issuer.SetUserInfo` | `ClaimStrings("groups")` succeeds, `TokenStrings("groups")` returns false, `Source("groups") == login.UserInfo` |
+| Claim overage | Return `_claim_names` / `_claim_sources` for a requested claim such as `groups` | Callback fails with `login.Denied`, `Reason: "claim_overage"`, `Field: "groups"` |
 | Rejected account | Have your sign-in hook return an error | No authenticated cookie and no success redirect |
 
 Never log the recorded Location, cookies or full callback on failure. The issuer is a test fixture for one registered client. Before deploying, also check the real provider's discovery values, callback registration, claims and proxy paths in your own staging environment.

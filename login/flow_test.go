@@ -498,6 +498,7 @@ func TestClaimKeys(t *testing.T) {
 		{"false value", map[string]any{"roles": json.RawMessage(`{"admin":false,"oncall":{"7":"example.org"}}`)}, nil, false},
 		{"null value", map[string]any{"roles": json.RawMessage(`{"admin":null,"oncall":{"7":"example.org"}}`)}, nil, false},
 		{"false value under a repeated name", map[string]any{"roles": json.RawMessage(`{"admin":false,"admin":{"7":"example.org"}}`)}, nil, false},
+		{"repeated name ending in false", map[string]any{"roles": json.RawMessage(`{"admin":{},"admin":false}`)}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.claims))

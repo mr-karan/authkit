@@ -115,12 +115,14 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 // or UserInfo claim, for providers that send groups or roles as an object
 // keyed by name. It returns each name once, sorted, and discards the values.
 // If any value is JSON null or false, it returns nil and false for the whole
-// claim. Every other value keeps its name. An empty object returns an empty
-// slice and true. A missing, null, or non-object claim, or an object with an
-// empty name, returns nil and false. Names match byte for byte, without case
-// folding, Unicode normalization, or trimming. If the provider puts a scope or
-// a deny flag in a value, decode Claims[name] and check the value yourself. To
-// require the signed ID token, also check Source(name) == IDToken.
+// claim. Every other value keeps its name, including the string "false". An
+// empty object returns an empty slice and true. A missing, null, or
+// non-object claim, or an object with an empty name, returns nil and false.
+// Names are compared after JSON decoding, without case folding, Unicode
+// normalization, or trimming; invalid UTF-8 decodes to U+FFFD. If the
+// provider puts a scope or a deny flag in a value, decode Claims[name] and
+// check the value yourself. To require the signed ID token, also check
+// Source(name) == IDToken.
 func (id Identity) ClaimKeys(name string) ([]string, bool) {
 	raw := id.Claims[name]
 	if id.Source(name) == Missing || !json.Valid(raw) {

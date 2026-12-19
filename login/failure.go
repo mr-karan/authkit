@@ -10,14 +10,23 @@ const (
 	Limited       Kind = "limited"
 )
 
-// Failure contains only local codes, trusted configuration keys and numbers.
-// Use errors.As to inspect it. No upstream error, token or response is retained.
+// Failure contains only local codes, trusted configuration keys, numbers and
+// refused audiences. Use errors.As to inspect it. No upstream error, token or
+// response is retained.
 type Failure struct {
 	Kind                       Kind
 	Stage, Reason              string
 	Provider, Field, OAuthCode string
 	HTTPStatus                 int
+	// Audiences lists the ID token aud values that are neither ClientID nor in
+	// TrustedAudiences, in token order. It is set only when Reason is
+	// "audience_invalid" and is nil otherwise. It holds at most 5 values, each
+	// cut to at most 128 bytes. The issuer signed them, so quote them when
+	// logging. Error leaves them out.
+	Audiences []string
 }
+
+const maxAudiences, maxAudienceBytes = 5, 128
 
 func (f *Failure) Error() string {
 	msg := "authkit: " + f.Stage + ": " + f.Reason

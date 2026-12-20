@@ -122,21 +122,32 @@ func cleanPath(s string) bool {
 }
 
 func (p *provider) destination(raw string) string {
+	return ReturnPath(p.ReturnPrefix, p.Fallback, raw)
+}
+
+// ReturnPath returns raw if it is a safe local destination inside prefix,
+// and fallback otherwise. A safe destination is a clean absolute path with an
+// optional query and at most 2048 bytes. It refuses absolute and
+// scheme-relative URLs, backslashes, control characters, dot segments and
+// percent-encoded path bytes. The path must equal prefix or continue it at a
+// segment boundary. The fragment is dropped. Use "/" as prefix to allow any
+// local path. Providers apply the same check to the next query field.
+func ReturnPath(prefix, fallback, raw string) string {
 	if len(raw) > 2048 || strings.ContainsAny(raw, "\\") || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
-		return p.Fallback
+		return fallback
 	}
 	u, err := url.Parse(raw)
 	if err != nil || !strings.HasPrefix(raw, "/") || u.IsAbs() || u.Host != "" || u.User != nil ||
 		!cleanPath(u.Path) || u.RawPath != "" {
-		return p.Fallback
+		return fallback
 	}
-	prefix := strings.TrimSuffix(p.ReturnPrefix, "/")
+	prefix = strings.TrimSuffix(prefix, "/")
 	if u.Path != prefix && !strings.HasPrefix(u.Path, prefix+"/") {
-		return p.Fallback
+		return fallback
 	}
 	query, err := url.QueryUnescape(u.RawQuery)
 	if err != nil || strings.IndexFunc(query, unicode.IsControl) >= 0 || strings.Contains(query, "\\") {
-		return p.Fallback
+		return fallback
 	}
 	return u.RequestURI()
 }

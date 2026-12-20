@@ -76,7 +76,7 @@ func check(t *testing.T, err error) {
 func database(t *testing.T, postgres bool) *sql.DB {
 	t.Helper()
 	db := open(t, postgres)
-	for _, step := range Migrations {
+	for _, step := range steps(postgres) {
 		_, err := db.Exec(step)
 		check(t, err)
 	}

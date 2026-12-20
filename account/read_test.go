@@ -17,7 +17,7 @@ func TestReadDB(t *testing.T) {
 	check(t, err)
 	t.Cleanup(func() { writer.Close() })
 	writer.SetMaxOpenConns(1)
-	for _, step := range Migrations {
+	for _, step := range SQLiteMigrations {
 		_, err := writer.Exec(step)
 		check(t, err)
 	}

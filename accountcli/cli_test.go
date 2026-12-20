@@ -28,7 +28,7 @@ func service(t *testing.T) *account.Service {
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
-	for _, step := range account.Migrations {
+	for _, step := range account.SQLiteMigrations {
 		_, err := db.Exec(step)
 		check(t, err)
 	}

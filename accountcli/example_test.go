@@ -20,7 +20,7 @@ func ExampleRun() {
 	}
 	err := accountcli.Run(context.Background(), accounts, os.Args[2:], os.Stdin, os.Stdout)
 	if errors.Is(err, accountcli.ErrUsage) {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "%s\n\n%s", err, accountcli.Usage)
 		os.Exit(2)
 	}
 	if err != nil {

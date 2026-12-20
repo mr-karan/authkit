@@ -10,8 +10,6 @@ import (
 	"github.com/mr-karan/authkit/login"
 )
 
-const sessionLifetime = 8 * time.Hour
-
 // User is a snapshot of the current account for one request.
 // Can checks exact global permissions. The zero value grants nothing.
 type User struct {
@@ -39,7 +37,7 @@ func (s *Service) cookieValue(r *http.Request) string {
 }
 
 func (s *Service) setCookie(w http.ResponseWriter, raw string) {
-	age := int(sessionLifetime / time.Second)
+	age := int(s.lifetime / time.Second)
 	if raw == "" {
 		age = -1
 	}
@@ -87,7 +85,7 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential) er
 	err = tx.QueryRowContext(ctx, `INSERT INTO authkit_sessions (digest,expires,user_id,revision)
         SELECT $1,$2,id,revision FROM authkit_users WHERE id=$3 AND revision=$4 AND disabled=0
         RETURNING (SELECT role FROM authkit_users WHERE id=user_id)`,
-		digest(raw), s.now().Add(sessionLifetime).Unix(), c.id, c.revision).Scan(&role)
+		digest(raw), s.now().Add(s.lifetime).Unix(), c.id, c.revision).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}

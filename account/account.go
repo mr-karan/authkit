@@ -4,6 +4,7 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -73,6 +74,10 @@ type Config struct {
 	// RejectPassword optionally checks a local breached-password blocklist.
 	// Never log the supplied password or send it to a remote service.
 	RejectPassword func(string) bool
+	// SessionLifetime is how long a browser session lasts after sign-in,
+	// without sliding renewal. Zero means eight hours. Other values must lie
+	// between one minute and 30 days.
+	SessionLifetime time.Duration
 	// OnError receives bounded operational failures from the mail worker.
 	// It must be concurrency safe. No account or provider data is included.
 	OnError func(error)
@@ -89,6 +94,7 @@ type Service struct {
 	reject         func(string) bool
 	report         func(error)
 	now            func() time.Time
+	lifetime       time.Duration
 	dummy          string
 	slots          chan struct{}
 	jobs           chan job
@@ -120,8 +126,12 @@ func New(cfg Config) (*Service, error) {
 		cfg.DB == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
 		return nil, errors.New("account: invalid origin, database, cookie name or roles")
 	}
+	lifetime := cmp.Or(cfg.SessionLifetime, 8*time.Hour)
+	if lifetime < time.Minute || lifetime > 30*24*time.Hour {
+		return nil, errors.New("account: session lifetime must be between one minute and 30 days")
+	}
 	s := &Service{db: cfg.DB, origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
-		mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, slots: make(chan struct{}, 2)}
+		mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
 	s.cookie = "__Host-" + cfg.CookieName
 	if !s.secure {
 		s.cookie = "dev-" + cfg.CookieName

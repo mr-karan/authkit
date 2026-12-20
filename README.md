@@ -113,7 +113,7 @@ Both handlers use `net/http`. To integrate with existing routes, custom error pa
 go get github.com/mr-karan/authkit/account@latest
 ```
 
-Apply the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations), with instructions in each step's header. SQLite step 2 needs foreign keys off: see [applying migrations](docs/cookbook/operations.md#apply-migrations). The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
+Apply the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations), with instructions in each step's header. On SQLite, an existing populated `authkit_users` needs foreign keys off for step 2: see [applying migrations](docs/cookbook/operations.md#apply-migrations). The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
 
 ```go
 package web

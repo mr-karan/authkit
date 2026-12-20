@@ -18,7 +18,7 @@
 Step 2 makes email optional for OIDC accounts and adds the groups snapshot. It keeps accounts, passwords, links, sessions and application rows that reference `authkit_users(id)`.
 
 - **PostgreSQL** alters the table in place. Application foreign keys, views and constraint names stay as they are. Apply it like any other step.
-- **SQLite** cannot drop `NOT NULL` in place, so the step rebuilds `authkit_users` with [SQLite's procedure for other table changes](https://www.sqlite.org/lang_altertable.html#otheralter). With foreign keys on, dropping the old table would cascade into your tables or null their references, so the step refuses to run and fails with `turn PRAGMA foreign_keys off before this step`. Apply it on one dedicated connection:
+- **SQLite** cannot drop `NOT NULL` in place, so the step rebuilds `authkit_users` with [SQLite's procedure for other table changes](https://www.sqlite.org/lang_altertable.html#otheralter). On a fresh install `authkit_users` is empty, so the rebuild cannot reach your rows, and the step applies like any other, even with foreign keys on. When `authkit_users` already has rows and foreign keys are on, dropping the old table would cascade into your tables or null their references, so the step refuses to run and fails with `turn PRAGMA foreign_keys off before this step`. In that case, apply it on one dedicated connection:
 
 ```go
 conn, err := db.Conn(ctx)

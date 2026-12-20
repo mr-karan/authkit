@@ -3,7 +3,11 @@
 -- place, so this step rebuilds authkit_users with SQLite's documented
 -- procedure (https://www.sqlite.org/lang_altertable.html#otheralter).
 -- Accounts, passwords, links and sessions are kept, and so are application
--- rows that reference authkit_users(id). Apply it like this:
+-- rows that reference authkit_users(id).
+--
+-- On a fresh install authkit_users is empty, so the rebuild cannot touch an
+-- application row, and the step runs like any other, even with foreign keys
+-- on. When authkit_users already has rows, apply it like this:
 --
 --   1. On one connection, outside any transaction, run PRAGMA foreign_keys=OFF.
 --      With foreign keys on, dropping the old table would cascade into
@@ -16,7 +20,8 @@ CREATE TEMP TABLE IF NOT EXISTS authkit_migration_guard (
     foreign_keys INTEGER
         CONSTRAINT "turn PRAGMA foreign_keys off before this step" CHECK (foreign_keys = 0)
 );
-INSERT INTO authkit_migration_guard SELECT foreign_keys FROM pragma_foreign_keys;
+INSERT INTO authkit_migration_guard SELECT foreign_keys FROM pragma_foreign_keys
+    WHERE EXISTS (SELECT 1 FROM authkit_users);
 DROP TABLE authkit_migration_guard;
 
 CREATE TABLE authkit_users_next (

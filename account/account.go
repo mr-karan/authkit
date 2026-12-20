@@ -37,7 +37,7 @@ var migrations embed.FS
 // one, so an upgrade applies the steps past that count. New never executes or
 // checks them. The SQL ships in account/migrations for review. Each step's
 // header says how to apply it. SQLite step 2 needs foreign keys turned off
-// first; see the operations guide.
+// first when authkit_users already has rows; see the operations guide.
 var (
 	SQLiteMigrations   = load("sqlite")
 	PostgresMigrations = load("postgres")

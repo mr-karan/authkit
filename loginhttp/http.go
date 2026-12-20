@@ -2,13 +2,18 @@
 package loginhttp
 
 import (
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/mr-karan/authkit/login"
 )
 
 // Web handles the temporary sign-in cookie, never an application session.
-type Web struct{ client *login.Client }
+type Web struct {
+	client *login.Client
+	starts *bucket
+}
 
 // New wraps a successfully constructed client.
 func New(client *login.Client) *Web { return &Web{client: client} }
@@ -18,8 +23,11 @@ func request(r *http.Request) login.Request {
 }
 
 // Begin reads ?next=, sets a short-lived cookie and redirects to the provider.
-// If it returns an error the response is untouched.
+// If it returns an error the response is untouched. See WithStartLimit.
 func (web *Web) Begin(w http.ResponseWriter, r *http.Request, key string) error {
+	if web.starts != nil && web.client.HasProvider(key) && !web.starts.take(time.Now()) {
+		return &login.Failure{Kind: login.Limited, Stage: "start", Reason: "rate_limited", Provider: key}
+	}
 	start, err := web.client.Begin(r.Context(), key, request(r))
 	if err != nil {
 		return err
@@ -58,6 +66,10 @@ func (web *Web) Handlers(key string, signIn SignIn, failed Failed) (start, callb
 	}
 	start = func(w http.ResponseWriter, r *http.Request) {
 		if err := web.Begin(w, r, key); err != nil {
+			var f *login.Failure
+			if errors.As(err, &f) && f.Reason == "rate_limited" {
+				w.Header().Set("Retry-After", web.starts.retryAfter())
+			}
 			failed(w, r, err)
 		}
 	}

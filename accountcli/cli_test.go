@@ -136,6 +136,7 @@ func TestUsage(t *testing.T) {
 		{"frobnicate"},
 		{"add", "--password=" + secret, "--role", "member", "--email", "a@example.org", "alice"},
 		{"add", "--password", secret, "--role", "member", "--email", "a@example.org", "alice"},
+		{"add", "--password-stdin=" + secret, "--role", "member", "--email", "a@example.org", "alice"},
 		{"add", "--role", "member", "--email", "a@example.org", "alice", secret},
 		{"add", "--role", "member", "--email", "a@example.org", "alice"},
 		{"add", "--role", "member", "--email", "a@example.org", "--password-stdin", "--password-file", "x", "alice"},

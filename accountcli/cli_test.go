@@ -14,6 +14,7 @@ import (
 
 	"github.com/mr-karan/authkit/account"
 	"github.com/mr-karan/authkit/accountcli"
+	"github.com/mr-karan/authkit/store/sqlite"
 	_ "modernc.org/sqlite"
 )
 
@@ -29,11 +30,13 @@ func service(t *testing.T) *account.Service {
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
-	for _, step := range account.SQLiteMigrations {
+	for _, step := range sqlite.AccountMigrations {
 		_, err := db.Exec(step)
 		check(t, err)
 	}
-	s, err := account.New(account.Config{DB: db, Origin: "https://app.example", CookieName: "app", Passwords: true,
+	st, err := sqlite.NewAccounts(db)
+	check(t, err)
+	s, err := account.New(account.Config{Store: st, Origin: "https://app.example", CookieName: "app", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}}})
 	check(t, err)
 	t.Cleanup(s.Close)

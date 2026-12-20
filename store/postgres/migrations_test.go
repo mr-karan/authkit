@@ -1,0 +1,147 @@
+package postgres_test
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/mr-karan/authkit/store/postgres"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Released steps never change. Hashes match authkit v0.3.0 byte for byte.
+func TestReleasedMigrations(t *testing.T) {
+	wantAccount := []string{
+		"acc7ab50c3ee1a59b4324fb63aa8e73ed5a9fba900502ea4eb199763d929d2c8",
+		"9cf4ce9607779bb862bcdf13fbc469c42f3f1ef9b7a90200eb4fb81dba571036",
+	}
+	if len(postgres.AccountMigrations) != len(wantAccount) {
+		t.Fatalf("%d account steps, want %d", len(postgres.AccountMigrations), len(wantAccount))
+	}
+	for i, want := range wantAccount {
+		sum := sha256.Sum256([]byte(postgres.AccountMigrations[i]))
+		if got := hex.EncodeToString(sum[:]); got != want {
+			t.Fatalf("account step %d sha256 = %s, want %s", i+1, got, want)
+		}
+	}
+	const wantAttempt = "438e1e1019ededd33e6d8c79a25fe910d5511b97622fb73cf92d58bdf1574499"
+	if len(postgres.AttemptMigrations) != 1 {
+		t.Fatalf("%d attempt steps, want 1", len(postgres.AttemptMigrations))
+	}
+	sum := sha256.Sum256([]byte(postgres.AttemptMigrations[0]))
+	if got := hex.EncodeToString(sum[:]); got != wantAttempt {
+		t.Fatalf("attempt step 1 sha256 = %s, want %s", got, wantAttempt)
+	}
+}
+
+func openIsolatedSchema(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	dsn := os.Getenv("AUTHKIT_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set AUTHKIT_TEST_POSTGRES to a disposable database")
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	check(t, err)
+	root := stdlib.OpenDB(*cfg)
+	schema := fmt.Sprintf("authkit_%x", rand.Text())
+	_, err = root.Exec("CREATE SCHEMA " + schema)
+	check(t, err)
+	t.Cleanup(func() {
+		defer root.Close()
+		_, err := root.Exec("DROP SCHEMA " + schema + " CASCADE")
+		check(t, err)
+	})
+	isolated := cfg.Copy()
+	isolated.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*isolated)
+	t.Cleanup(func() { db.Close() })
+	return db, schema
+}
+
+func TestMigrations(t *testing.T) {
+	db, _ := openIsolatedSchema(t)
+	exec := func(q string) {
+		t.Helper()
+		_, err := db.Exec(q)
+		check(t, err)
+	}
+	exec(postgres.AccountMigrations[0])
+	exec(`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','alice@example.org','admin','hash')`)
+	exec(`INSERT INTO authkit_users (id,username,email,role,issuer,subject) VALUES ('u2','sam','sam@example.org','member','https://idp.example','s-2')`)
+	exec(`INSERT INTO authkit_sessions (digest,user_id,revision,expires) VALUES ('d1','u1',1,4102444800)`)
+	for _, step := range postgres.AccountMigrations[1:] {
+		tx, err := db.BeginTx(context.Background(), nil)
+		check(t, err)
+		_, err = tx.Exec(step)
+		check(t, err)
+		check(t, tx.Commit())
+	}
+	var users, sessions int
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM authkit_users`).Scan(&users))
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM authkit_sessions`).Scan(&sessions))
+	if users != 2 || sessions != 1 {
+		t.Fatalf("got %d users and %d sessions, want 2 and 1", users, sessions)
+	}
+	exec(`INSERT INTO authkit_users (id,username,role,issuer,subject) VALUES ('u3','x1','member','https://idp.example','s-3')`)
+	exec(`INSERT INTO authkit_users (id,username,role,issuer,subject) VALUES ('u4','x2','member','https://idp.example','s-4')`)
+	for _, bad := range []string{
+		`INSERT INTO authkit_users (id,username,role) VALUES ('u5','nomail','member')`,
+		`INSERT INTO authkit_users (id,username,email,role,issuer,subject) VALUES ('u6','x3','alice@example.org','member','https://idp.example','s-6')`,
+		`UPDATE authkit_users SET oidc_groups='["ops"]' WHERE id='u1'`,
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestPostgresMigrationKeepsAppRows(t *testing.T) {
+	db, _ := openIsolatedSchema(t)
+	for _, q := range []string{
+		postgres.AccountMigrations[0],
+		`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
+		`CREATE VIEW admins AS SELECT id FROM authkit_users WHERE role='admin'`,
+		`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','a@example.org','admin','h')`,
+		`INSERT INTO reports (id,owner) VALUES (1,'u1')`,
+	} {
+		_, err := db.Exec(q)
+		check(t, err)
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	check(t, err)
+	_, err = tx.Exec(postgres.AccountMigrations[1])
+	check(t, err)
+	check(t, tx.Commit())
+
+	var n int
+	var o sql.NullString
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM reports`).Scan(&n))
+	check(t, db.QueryRow(`SELECT owner FROM reports WHERE id=1`).Scan(&o))
+	if n != 1 || o.String != "u1" {
+		t.Fatalf("step changed app rows: %d %v", n, o)
+	}
+	var odd int
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM pg_constraint WHERE conrelid='authkit_users'::regclass AND conname LIKE '%next%'`).Scan(&odd))
+	if odd != 0 {
+		t.Fatal("unexpected constraint names")
+	}
+	_, err = db.Exec(`DELETE FROM authkit_users WHERE id='u1'`)
+	check(t, err)
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM reports`).Scan(&n))
+	if n != 0 {
+		t.Fatal("application foreign key lost")
+	}
+}

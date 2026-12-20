@@ -9,16 +9,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
 	"github.com/mr-karan/authkit/logintest"
 	"github.com/mr-karan/authkit/ratelimit"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 func TestStartLimit(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := attempt.NewMemory(64)
+	store, _ := memory.NewAttempts(64)
 	c, err := login.New(t.Context(), i.Config(), store)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func (failingLimiter) Allow(context.Context, string, int, time.Duration) (bool, 
 
 func TestWithRateLimiterAndClock(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := attempt.NewMemory(16)
+	store, _ := memory.NewAttempts(16)
 	c, err := login.New(t.Context(), i.Config(), store)
 	if err != nil {
 		t.Fatal(err)

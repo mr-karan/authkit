@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/logintest"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 type transport func(*http.Request) (*http.Response, error)
@@ -27,7 +27,7 @@ func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f
 
 func newClient(t *testing.T, cfg login.Config) *login.Client {
 	t.Helper()
-	m, _ := attempt.NewMemory(100)
+	m, _ := memory.NewAttempts(100)
 	c, err := login.New(t.Context(), cfg, m)
 	if err != nil {
 		t.Fatal(err)
@@ -417,7 +417,7 @@ func (b badVerifier) Put(ctx context.Context, key [32]byte, a login.Attempt, now
 
 func TestProviderRejectsBadPKCE(t *testing.T) {
 	i := logintest.New(t)
-	m, _ := attempt.NewMemory(4)
+	m, _ := memory.NewAttempts(4)
 	c, err := login.New(t.Context(), i.Config(), badVerifier{m})
 	if err != nil {
 		t.Fatal(err)
@@ -475,7 +475,7 @@ func (offlineStore) Take(context.Context, [32]byte, time.Time) (login.Attempt, b
 
 func TestStoreFailure(t *testing.T) {
 	i := logintest.New(t)
-	m, _ := attempt.NewMemory(1)
+	m, _ := memory.NewAttempts(1)
 	c, err := login.New(t.Context(), i.Config(), offlineStore{m})
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +962,7 @@ func TestConfigClockAndLimits(t *testing.T) {
 	cfg.AttemptLifetime = 2 * time.Minute
 	cfg.MaxPending = 2
 
-	store, err := attempt.NewMemory(8)
+	store, err := memory.NewAttempts(8)
 	if err != nil {
 		t.Fatal(err)
 	}

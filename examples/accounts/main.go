@@ -15,9 +15,10 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
+	"github.com/mr-karan/authkit/store/memory"
+	"github.com/mr-karan/authkit/store/sqlite"
 	_ "modernc.org/sqlite"
 )
 
@@ -61,14 +62,18 @@ func run() error {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	// Only this disposable demo database is initialized by the program.
-	for _, step := range account.SQLiteMigrations {
+	for _, step := range sqlite.AccountMigrations {
 		if _, err = db.ExecContext(ctx, step); err != nil {
 			return err
 		}
 	}
+	st, err := sqlite.NewAccounts(db)
+	if err != nil {
+		return err
+	}
 
 	accounts, err := account.New(account.Config{
-		DB: db, Origin: origin, CookieName: "demo", Development: true,
+		Store: st, Origin: origin, CookieName: "demo", Development: true,
 		Passwords: true, Mailer: mailbox(inbox),
 		Roles: map[string][]string{
 			"member": {"reports.read"},
@@ -135,7 +140,7 @@ func registerOIDC(ctx context.Context, mux *http.ServeMux, accounts *account.Ser
 		name, _, _ := strings.Cut(email, "@")
 		return account.Admission{Username: name, Email: email, Role: "member", Create: true}, nil
 	}
-	store, err := attempt.NewMemory(128)
+	store, err := memory.NewAttempts(128)
 	if err != nil {
 		return err
 	}

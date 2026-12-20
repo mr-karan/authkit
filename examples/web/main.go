@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/alexedwards/scs/v2"
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 const address = "127.0.0.1:8080"
@@ -46,7 +46,7 @@ func handler(ctx context.Context, cfg login.Config, allowed string) (http.Handle
 	if allowed == "" {
 		return nil, errors.New("set ALLOWED_EMAIL to the one address allowed to sign in")
 	}
-	pending, err := attempt.NewMemory(128)
+	pending, err := memory.NewAttempts(128)
 	if err != nil {
 		return nil, err
 	}

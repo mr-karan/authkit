@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/logintest"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 func TestRemoteFailures(t *testing.T) {
@@ -46,7 +46,7 @@ func TestRemoteFailures(t *testing.T) {
 				}
 				return base.RoundTrip(r)
 			})
-			m, _ := attempt.NewMemory(2)
+			m, _ := memory.NewAttempts(2)
 			c, err := login.New(t.Context(), cfg, m)
 			if err == nil {
 				_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
@@ -91,7 +91,7 @@ func TestTimeout(t *testing.T) {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
-	m, _ := attempt.NewMemory(1)
+	m, _ := memory.NewAttempts(1)
 	_, err := login.New(context.Background(), cfg, m)
 	failure(t, err, login.Unavailable, "timeout")
 }
@@ -99,7 +99,7 @@ func TestTimeout(t *testing.T) {
 func TestChangedRegistration(t *testing.T) {
 	i := logintest.New(t)
 	cfg := i.Config()
-	m, _ := attempt.NewMemory(1)
+	m, _ := memory.NewAttempts(1)
 	a, err := login.New(t.Context(), cfg, m)
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestUserInfoClaimsRequiresEndpoint(t *testing.T) {
 		resp.Body = io.NopCloser(bytes.NewReader(out))
 		return resp, nil
 	})
-	m, _ := attempt.NewMemory(1)
+	m, _ := memory.NewAttempts(1)
 	_, err := login.New(t.Context(), cfg, m)
 	var f *login.Failure
 	if !errors.As(err, &f) || f.Kind != login.Misconfigured || f.Field != "UserInfoEndpoint" {
@@ -182,7 +182,7 @@ func TestLazyDiscovery(t *testing.T) {
 		return base.RoundTrip(r)
 	})
 
-	store, err := attempt.NewMemory(16)
+	store, err := memory.NewAttempts(16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestLazyDiscovery(t *testing.T) {
 
 func TestLazyDiscoveryCrossReplicaFinish(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := attempt.NewMemory(4)
+	store, _ := memory.NewAttempts(4)
 
 	// Replica A discovers eagerly and begins a login.
 	a, err := login.New(t.Context(), i.Config(), store)
@@ -296,7 +296,7 @@ func TestLazyDiscoveryValidatesStaticConfig(t *testing.T) {
 	cfg := i.Config()
 	cfg.LazyDiscovery = true
 	cfg.Providers[0].CallbackURL = "http://insecure.example/callback"
-	m, _ := attempt.NewMemory(1)
+	m, _ := memory.NewAttempts(1)
 	_, err := login.New(t.Context(), cfg, m)
 	var f *login.Failure
 	if !errors.As(err, &f) || f.Kind != login.Misconfigured || f.Field != "CallbackURL" {

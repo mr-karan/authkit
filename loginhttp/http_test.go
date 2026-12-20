@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/mr-karan/authkit/attempt"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
 	"github.com/mr-karan/authkit/logintest"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 func TestHandlers(t *testing.T) {
@@ -22,7 +22,7 @@ func TestHandlers(t *testing.T) {
 	i.Provider.LocalCallbackPath = "/return"
 	i.Provider.ReturnPrefix = "/reports"
 	i.Provider.Fallback = "/reports"
-	store, _ := attempt.NewMemory(8)
+	store, _ := memory.NewAttempts(8)
 	c, err := login.New(t.Context(), i.Config(), store)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestHandlers(t *testing.T) {
 
 func TestCustomHandler(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := attempt.NewMemory(1)
+	store, _ := memory.NewAttempts(1)
 	c, err := login.New(t.Context(), i.Config(), store)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestCustomHandler(t *testing.T) {
 // Two independently discovered clients share one pending login store.
 func TestTwoClients(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := attempt.NewMemory(4)
+	store, _ := memory.NewAttempts(4)
 	var callbacks []http.HandlerFunc
 	var count atomic.Int32
 	var request *http.Request
@@ -196,7 +196,7 @@ func TestLazyDiscoveryHandlers(t *testing.T) {
 		}
 		return base.RoundTrip(r)
 	})
-	store, _ := attempt.NewMemory(4)
+	store, _ := memory.NewAttempts(4)
 	c, err := login.New(t.Context(), cfg, store)
 	if err != nil {
 		t.Fatal(err)

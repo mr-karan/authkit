@@ -4,6 +4,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -22,17 +23,24 @@ type memUser struct {
 	resetAfter time.Time
 }
 
-func cloneUser(u account.StoredUser) account.StoredUser {
-	if len(u.Groups) == 0 {
-		u.Groups = nil
-	} else {
-		u.Groups = slices.Clone(u.Groups)
+func (u *memUser) clearLink() {
+	u.linkDigest, u.linkKind, u.linkUntil = "", "", time.Time{}
+}
+
+func cloneGroups(groups []string) []string {
+	if len(groups) == 0 {
+		return nil
 	}
+	return slices.Clone(groups)
+}
+
+func cloneUser(u account.StoredUser) account.StoredUser {
+	u.Groups = cloneGroups(u.Groups)
 	return u
 }
 
 // Accounts implements account.Store, account.SessionStore, account.LinkStore,
-// account.SessionAuthenticator, and account.SessionStarter in memory.
+// and account.AtomicSessionStore in memory.
 type Accounts struct {
 	mu       sync.Mutex
 	users    map[string]*memUser
@@ -54,50 +62,55 @@ var (
 	_ account.AtomicSessionStore = (*Accounts)(nil)
 )
 
-func (a *Accounts) conflictLocked(u account.StoredUser, excludeID string) bool {
-	for id, mu := range a.users {
-		if id == excludeID {
-			continue
-		}
-		if mu.user.ID == u.ID || mu.user.Username == u.Username {
-			return true
-		}
-		if u.Email != "" && mu.user.Email == u.Email {
-			return true
-		}
-		if u.Issuer != "" && u.Subject != "" && mu.user.Issuer == u.Issuer && mu.user.Subject == u.Subject {
-			return true
+func (a *Accounts) findUserLocked(match func(*memUser) bool) *memUser {
+	for _, mu := range a.users {
+		if match(mu) {
+			return mu
 		}
 	}
-	return false
+	return nil
+}
+
+func (a *Accounts) conflictLocked(u account.StoredUser, excludeID string) bool {
+	return a.findUserLocked(func(mu *memUser) bool {
+		if mu.user.ID == excludeID {
+			return false
+		}
+		return mu.user.ID == u.ID || mu.user.Username == u.Username ||
+			(u.Email != "" && mu.user.Email == u.Email) ||
+			(u.Issuer != "" && u.Subject != "" && mu.user.Issuer == u.Issuer && mu.user.Subject == u.Subject)
+	}) != nil
 }
 
 func (a *Accounts) digestTakenLocked(digest, excludeID string) bool {
 	if digest == "" {
 		return false
 	}
-	for id, mu := range a.users {
-		if id != excludeID && mu.linkDigest == digest {
-			return true
+	return a.findUserLocked(func(mu *memUser) bool {
+		return mu.user.ID != excludeID && mu.linkDigest == digest
+	}) != nil
+}
+
+func (a *Accounts) deleteUserSessionsLocked(userID string) {
+	for d, s := range a.sessions {
+		if s.UserID == userID {
+			delete(a.sessions, d)
 		}
 	}
-	return false
 }
 
 func (a *Accounts) Create(ctx context.Context, u account.StoredUser) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if u.ID == "" || u.Username == "" || u.Role == "" || ((u.Issuer == "") != (u.Subject == "")) {
+	switch {
+	case u.ID == "" || u.Username == "" || u.Role == "" || ((u.Issuer == "") != (u.Subject == "")):
 		return errors.New("memory: invalid account")
-	}
-	if u.Issuer != "" && u.PasswordHash != "" {
+	case u.Issuer != "" && u.PasswordHash != "":
 		return errors.New("memory: oidc account cannot have password")
-	}
-	if u.Issuer == "" && u.Email == "" {
+	case u.Issuer == "" && u.Email == "":
 		return errors.New("memory: local account requires email")
-	}
-	if u.Issuer == "" && len(u.Groups) > 0 {
+	case u.Issuer == "" && len(u.Groups) > 0:
 		return errors.New("memory: local account cannot have groups")
 	}
 	a.mu.Lock()
@@ -105,11 +118,21 @@ func (a *Accounts) Create(ctx context.Context, u account.StoredUser) error {
 	if a.conflictLocked(u, "") {
 		return account.ErrConflict
 	}
-	if u.Revision == 0 {
-		u.Revision = 1
-	}
+	u.Revision = cmp.Or(u.Revision, int64(1))
 	a.users[u.ID] = &memUser{user: cloneUser(u)}
 	return nil
+}
+
+func (a *Accounts) getMatching(ctx context.Context, match func(*memUser) bool) (account.StoredUser, error) {
+	if err := ctx.Err(); err != nil {
+		return account.StoredUser{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if mu := a.findUserLocked(match); mu != nil {
+		return cloneUser(mu.user), nil
+	}
+	return account.StoredUser{}, account.ErrNotFound
 }
 
 func (a *Accounts) GetByID(ctx context.Context, id string) (account.StoredUser, error) {
@@ -126,31 +149,11 @@ func (a *Accounts) GetByID(ctx context.Context, id string) (account.StoredUser, 
 }
 
 func (a *Accounts) GetByUsername(ctx context.Context, username string) (account.StoredUser, error) {
-	if err := ctx.Err(); err != nil {
-		return account.StoredUser{}, err
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, mu := range a.users {
-		if mu.user.Username == username {
-			return cloneUser(mu.user), nil
-		}
-	}
-	return account.StoredUser{}, account.ErrNotFound
+	return a.getMatching(ctx, func(mu *memUser) bool { return mu.user.Username == username })
 }
 
 func (a *Accounts) GetByOIDC(ctx context.Context, issuer, subject string) (account.StoredUser, error) {
-	if err := ctx.Err(); err != nil {
-		return account.StoredUser{}, err
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, mu := range a.users {
-		if mu.user.Issuer == issuer && mu.user.Subject == subject {
-			return cloneUser(mu.user), nil
-		}
-	}
-	return account.StoredUser{}, account.ErrNotFound
+	return a.getMatching(ctx, func(mu *memUser) bool { return mu.user.Issuer == issuer && mu.user.Subject == subject })
 }
 
 func (a *Accounts) List(ctx context.Context) ([]account.StoredUser, error) {
@@ -179,12 +182,10 @@ func (a *Accounts) UpdateOIDC(ctx context.Context, id string, upd account.OIDCUp
 	if !ok || mu.user.Issuer == "" || mu.user.Disabled {
 		return 0, account.ErrNotFound
 	}
-	if upd.SetEmail && upd.Email != "" {
-		for oid, other := range a.users {
-			if oid != id && other.user.Email == upd.Email {
-				return 0, account.ErrConflict
-			}
-		}
+	if upd.SetEmail && upd.Email != "" && a.findUserLocked(func(other *memUser) bool {
+		return other.user.ID != id && other.user.Email == upd.Email
+	}) != nil {
+		return 0, account.ErrConflict
 	}
 	if upd.SetEmail {
 		mu.user.Email = upd.Email
@@ -192,11 +193,7 @@ func (a *Accounts) UpdateOIDC(ctx context.Context, id string, upd account.OIDCUp
 	if upd.Role != "" {
 		mu.user.Role = upd.Role
 	}
-	if len(upd.Groups) == 0 {
-		mu.user.Groups = nil
-	} else {
-		mu.user.Groups = slices.Clone(upd.Groups)
-	}
+	mu.user.Groups = cloneGroups(upd.Groups)
 	return mu.user.Revision, nil
 }
 
@@ -221,19 +218,14 @@ func (a *Accounts) SetDisabled(ctx context.Context, id string, disabled bool) (s
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	mu, ok := a.users[id]
-	if !ok {
+	if !ok || (!disabled && !mu.user.Disabled) {
 		return "", account.ErrNotFound
 	}
+	mu.user.Disabled = disabled
 	if disabled {
-		mu.user.Disabled = true
 		mu.user.Revision++
-		mu.linkDigest, mu.linkKind, mu.linkUntil = "", "", time.Time{}
-		return mu.user.Username, nil
+		mu.clearLink()
 	}
-	if !mu.user.Disabled {
-		return "", account.ErrNotFound
-	}
-	mu.user.Disabled = false
 	return mu.user.Username, nil
 }
 
@@ -258,15 +250,12 @@ func (a *Accounts) SetPassword(ctx context.Context, id, hash string, expectRevis
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	mu, ok := a.users[id]
-	if !ok || mu.user.Issuer != "" {
-		return "", "", account.ErrNotFound
-	}
-	if expectRevision > 0 && (mu.user.Disabled || mu.user.Revision != expectRevision) {
+	if !ok || mu.user.Issuer != "" || (expectRevision > 0 && (mu.user.Disabled || mu.user.Revision != expectRevision)) {
 		return "", "", account.ErrNotFound
 	}
 	mu.user.PasswordHash = hash
 	mu.user.Revision++
-	mu.linkDigest, mu.linkKind, mu.linkUntil = "", "", time.Time{}
+	mu.clearLink()
 	return mu.user.Username, mu.user.Email, nil
 }
 
@@ -280,14 +269,9 @@ func (a *Accounts) Delete(ctx context.Context, id string) (string, error) {
 	if !ok {
 		return "", account.ErrNotFound
 	}
-	username := mu.user.Username
 	delete(a.users, id)
-	for d, s := range a.sessions {
-		if s.UserID == id {
-			delete(a.sessions, d)
-		}
-	}
-	return username, nil
+	a.deleteUserSessionsLocked(id)
+	return mu.user.Username, nil
 }
 
 func (a *Accounts) CreateSession(ctx context.Context, s account.Session) error {
@@ -336,14 +320,11 @@ func (a *Accounts) DeleteUserSessions(ctx context.Context, userID string) error 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for d, s := range a.sessions {
-		if s.UserID == userID {
-			delete(a.sessions, d)
-		}
-	}
+	a.deleteUserSessionsLocked(userID)
 	return nil
 }
 
+// PurgeSessions removes only sessions whose expiry is at or before now.
 func (a *Accounts) PurgeSessions(ctx context.Context, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -358,6 +339,8 @@ func (a *Accounts) PurgeSessions(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// PurgeStaleSessions removes expired sessions and sessions whose user no
+// longer exists or has a different revision.
 func (a *Accounts) PurgeStaleSessions(ctx context.Context, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -419,32 +402,20 @@ func (a *Accounts) UpsertInvite(ctx context.Context, u account.StoredUser, diges
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, existing := range a.users {
-		if existing.user.Email == u.Email {
-			if existing.user.Username == u.Username && existing.user.Role == u.Role &&
-				!existing.user.Disabled && existing.user.PasswordHash == "" && existing.user.Issuer == "" {
-				if a.digestTakenLocked(digest, existing.user.ID) {
-					return "", account.ErrConflict
-				}
-				existing.linkDigest = digest
-				existing.linkKind = account.LinkInvite
-				existing.linkUntil = expires
-				return existing.user.ID, nil
-			}
+	if existing := a.findUserLocked(func(mu *memUser) bool { return mu.user.Email == u.Email }); existing != nil {
+		if existing.user.Username != u.Username || existing.user.Role != u.Role ||
+			existing.user.Disabled || existing.user.PasswordHash != "" || existing.user.Issuer != "" ||
+			a.digestTakenLocked(digest, existing.user.ID) {
 			return "", account.ErrConflict
 		}
+		existing.linkDigest, existing.linkKind, existing.linkUntil = digest, account.LinkInvite, expires
+		return existing.user.ID, nil
 	}
 	if a.conflictLocked(u, "") || a.digestTakenLocked(digest, "") {
 		return "", account.ErrConflict
 	}
 	a.users[u.ID] = &memUser{
-		user: account.StoredUser{
-			ID:       u.ID,
-			Username: u.Username,
-			Email:    u.Email,
-			Role:     u.Role,
-			Revision: 1,
-		},
+		user:       account.StoredUser{ID: u.ID, Username: u.Username, Email: u.Email, Role: u.Role, Revision: 1},
 		linkDigest: digest,
 		linkKind:   account.LinkInvite,
 		linkUntil:  expires,
@@ -458,23 +429,15 @@ func (a *Accounts) IssueReset(ctx context.Context, email, digest string, expires
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, mu := range a.users {
-		if mu.user.Email != email {
-			continue
-		}
-		if mu.user.Disabled || mu.user.Issuer != "" || mu.user.PasswordHash == "" || mu.resetAfter.After(now) {
-			return "", account.ErrNotFound
-		}
-		if a.digestTakenLocked(digest, mu.user.ID) {
-			return "", account.ErrConflict
-		}
-		mu.linkDigest = digest
-		mu.linkKind = account.LinkReset
-		mu.linkUntil = expires
-		mu.resetAfter = nextAllowed
-		return mu.user.Username, nil
+	mu := a.findUserLocked(func(u *memUser) bool { return u.user.Email == email })
+	if mu == nil || mu.user.Disabled || mu.user.Issuer != "" || mu.user.PasswordHash == "" || mu.resetAfter.After(now) {
+		return "", account.ErrNotFound
 	}
-	return "", account.ErrNotFound
+	if a.digestTakenLocked(digest, mu.user.ID) {
+		return "", account.ErrConflict
+	}
+	mu.linkDigest, mu.linkKind, mu.linkUntil, mu.resetAfter = digest, account.LinkReset, expires, nextAllowed
+	return mu.user.Username, nil
 }
 
 func (a *Accounts) FindLink(ctx context.Context, digest string, kind account.LinkKind, now time.Time) (string, error) {
@@ -483,12 +446,13 @@ func (a *Accounts) FindLink(ctx context.Context, digest string, kind account.Lin
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, mu := range a.users {
-		if mu.linkDigest == digest && mu.linkKind == kind && mu.linkUntil.After(now) && !mu.user.Disabled {
-			return mu.user.ID, nil
-		}
+	mu := a.findUserLocked(func(u *memUser) bool {
+		return u.linkDigest == digest && u.linkKind == kind && u.linkUntil.After(now) && !u.user.Disabled
+	})
+	if mu == nil {
+		return "", account.ErrNotFound
 	}
-	return "", account.ErrNotFound
+	return mu.user.ID, nil
 }
 
 func (a *Accounts) RedeemLink(ctx context.Context, userID, digest string, kind account.LinkKind, passwordHash string, now time.Time) (string, string, error) {
@@ -499,16 +463,14 @@ func (a *Accounts) RedeemLink(ctx context.Context, userID, digest string, kind a
 	defer a.mu.Unlock()
 	mu, ok := a.users[userID]
 	if !ok || mu.user.Disabled || mu.user.Issuer != "" ||
-		mu.linkDigest != digest || mu.linkKind != kind || !mu.linkUntil.After(now) {
-		return "", "", account.ErrNotFound
-	}
-	if (kind == account.LinkInvite && mu.user.PasswordHash != "") ||
+		mu.linkDigest != digest || mu.linkKind != kind || !mu.linkUntil.After(now) ||
+		(kind == account.LinkInvite && mu.user.PasswordHash != "") ||
 		(kind == account.LinkReset && mu.user.PasswordHash == "") {
 		return "", "", account.ErrNotFound
 	}
 	mu.user.PasswordHash = passwordHash
 	mu.user.Revision++
-	mu.linkDigest, mu.linkKind, mu.linkUntil = "", "", time.Time{}
+	mu.clearLink()
 	return mu.user.Username, mu.user.Email, nil
 }
 
@@ -518,10 +480,8 @@ func (a *Accounts) ClearLink(ctx context.Context, digest string) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, mu := range a.users {
-		if mu.linkDigest == digest {
-			mu.linkDigest, mu.linkKind, mu.linkUntil = "", "", time.Time{}
-		}
+	if mu := a.findUserLocked(func(u *memUser) bool { return u.linkDigest == digest }); mu != nil {
+		mu.clearLink()
 	}
 	return nil
 }
@@ -534,7 +494,7 @@ func (a *Accounts) PurgeLinks(ctx context.Context, now time.Time) error {
 	defer a.mu.Unlock()
 	for _, mu := range a.users {
 		if mu.linkDigest != "" && !mu.linkUntil.After(now) {
-			mu.linkDigest, mu.linkKind, mu.linkUntil = "", "", time.Time{}
+			mu.clearLink()
 		}
 	}
 	return nil

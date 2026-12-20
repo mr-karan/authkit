@@ -26,7 +26,7 @@ Open the invitation in the private mail directory printed at startup. Set a pass
 
 ## Mount the account service
 
-First add the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [account/migrations](../../account/migrations) for review. On SQLite, if `authkit_users` already has rows, apply step 2 with foreign keys off, as [the operations guide](operations.md#apply-migrations) describes. A fresh install needs nothing special. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
+First add the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [account/migrations](../../account/migrations) for review. On SQLite, step 2 rebuilds `authkit_users`. If it already has rows, apply step 2 with foreign keys off, and in every case drop and recreate your views, triggers and indexes that name it in the same transaction, as [the operations guide](operations.md#apply-migrations) describes. A fresh install without such objects needs nothing special. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
 
 This setup enables passwords and accepts an optional mail transport, so tests can supply an inbox and deployments can use [SMTP](passwords.md#connect-an-smtp-relay).
 

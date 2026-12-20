@@ -263,3 +263,27 @@ func TestAdmitOIDCCallback(t *testing.T) {
 		t.Fatalf("admitted callback: %d", w.Code)
 	}
 }
+
+// SignInOIDC stores no groups, so it clears a snapshot AdmitOIDC stored.
+func TestSignInOIDCClearsGroups(t *testing.T) {
+	s := local(t, database(t, false))
+	check(t, s.ProvisionOIDC(t.Context(), "pat", "", "member", oidcID("s-1")))
+	id := login.Identity{Issuer: issuer, Subject: "s-1"}
+	groups := func(signIn loginhttp.SignIn) []string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		check(t, signIn(w, get(nil), id))
+		u, err := s.Authenticate(get(w.Result().Cookies()[0]))
+		check(t, err)
+		return u.Groups
+	}
+	admit := s.AdmitOIDC(func(context.Context, login.Identity) (Admission, error) {
+		return Admission{Groups: []string{"ops"}}, nil
+	})
+	if g := groups(admit); !slices.Equal(g, []string{"ops"}) {
+		t.Fatalf("admitted groups %q", g)
+	}
+	if g := groups(s.SignInOIDC); g != nil {
+		t.Fatalf("SignInOIDC kept groups %q", g)
+	}
+}

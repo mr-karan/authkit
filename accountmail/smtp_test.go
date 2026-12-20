@@ -23,6 +23,9 @@ func TestRelay(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 	server.Close()
+	fixedNow := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	wantDate := "Date: " + fixedNow.Format(time.RFC1123Z)
+
 	for _, mode := range []string{"implicit", "starttls", "no-tls"} {
 		t.Run(mode, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -83,17 +86,29 @@ func TestRelay(t *testing.T) {
 				_ = p.PrintfLine("250 delivered")
 				_, _ = p.ReadLine()
 				_ = p.PrintfLine("221 closing")
-				handled <- err == nil && strings.Contains(string(data), "Subject: Account invitation\n") && strings.Contains(string(data), "example message")
+				body := string(data)
+				handled <- err == nil &&
+					strings.Contains(body, "Subject: Account invitation\n") &&
+					strings.Contains(body, wantDate) &&
+					strings.Contains(body, "example message")
 			}()
 			password := rand.Text()
-			relay, err := NewSMTP(ln.Addr().String(), "accounts@example.org", "test", password, mode == "implicit")
+			relay, err := NewSMTP(SMTPConfig{
+				Addr:        ln.Addr().String(),
+				From:        "accounts@example.org",
+				Username:    "test",
+				Password:    password,
+				ImplicitTLS: mode == "implicit",
+				Timeout:     5 * time.Second,
+				RootCAs:     roots,
+				Now:         func() time.Time { return fixedNow },
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if strings.Contains(fmt.Sprintf("%v %#v", relay, relay), password) {
 				t.Fatal("credentials in relay formatting")
 			}
-			relay.roots = roots
 			err = relay.Send(t.Context(), account.Message{To: "person@example.org", Subject: "Account invitation", Body: "example message"})
 			if mode == "no-tls" && err != account.ErrDelivery || mode != "no-tls" && err != nil {
 				t.Fatal("unexpected delivery outcome", err)
@@ -111,10 +126,21 @@ func TestRelay(t *testing.T) {
 }
 
 func TestInvalidInput(t *testing.T) {
-	if _, err := NewSMTP("localhost:465", "sender@example.org\nTo: injected@example.org", "", "", true); err == nil {
-		t.Fatal("invalid address")
+	for _, cfg := range []SMTPConfig{
+		{Addr: "localhost:465", From: "sender@example.org\nTo: injected@example.org", ImplicitTLS: true},
+		{Addr: "badaddr", From: "sender@example.org", ImplicitTLS: true},
+		{Addr: "localhost:465", From: "sender@example.org", Username: "u"},
+		{Addr: "localhost:465", From: "sender@example.org", Password: "p"},
+		{Addr: "localhost:465", From: "sender@example.org", Timeout: -time.Second},
+	} {
+		if _, err := NewSMTP(cfg); err == nil {
+			t.Fatalf("accepted invalid config %+v", cfg)
+		}
 	}
-	s, _ := NewSMTP("localhost:465", "sender@example.org", "", "", true)
+	s, err := NewSMTP(SMTPConfig{Addr: "localhost:465", From: "sender@example.org", ImplicitTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Send(context.Background(), account.Message{To: "user@example.org", Subject: "Hello\r\nBcc: injected@example.org"}); err != account.ErrDelivery {
 		t.Fatal("invalid header")
 	}

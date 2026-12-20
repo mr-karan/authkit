@@ -2,6 +2,7 @@
 package accountmail
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -19,11 +20,37 @@ import (
 	"github.com/mr-karan/authkit/account"
 )
 
+// SMTPConfig configures an authenticated TLS SMTP relay.
+type SMTPConfig struct {
+	// Addr is the relay host:port.
+	Addr string
+	// From is the bare sender mailbox address.
+	From string
+	// Username and Password must both be set, or both left empty for a trusted
+	// unauthenticated relay.
+	Username string
+	Password string
+	// ImplicitTLS enables TLS from connect (typically port 465). Otherwise
+	// STARTTLS is mandatory.
+	ImplicitTLS bool
+	// Timeout bounds each delivery attempt. Zero defaults to 15 seconds.
+	Timeout time.Duration
+	// RootCAs optionally supplies trusted certificate roots. Nil uses system roots.
+	RootCAs *x509.CertPool
+	// Now returns the current time for the Date header. Nil defaults to time.Now.
+	Now func() time.Time
+}
+
+func (SMTPConfig) String() string   { return "[private SMTP config]" }
+func (SMTPConfig) GoString() string { return "[private SMTP config]" }
+
 // SMTP connects to a fixed relay. Construct it with NewSMTP.
 type SMTP struct {
 	addr, host, from, user, password string
 	implicit                         bool
+	timeout                          time.Duration
 	roots                            *x509.CertPool
+	now                              func() time.Time
 }
 
 func (*SMTP) String() string   { return "[private SMTP relay]" }
@@ -35,15 +62,28 @@ func mailbox(s string) bool {
 		strings.IndexFunc(s, func(r rune) bool { return r < 33 || r > 126 }) < 0
 }
 
-// NewSMTP requires host:port and a bare sender address. Set implicitTLS for
-// TLS from connect (typically port 465). Otherwise STARTTLS is mandatory.
-// Leave both credentials empty only for a trusted unauthenticated relay.
-func NewSMTP(addr, from, username, password string, implicitTLS bool) (*SMTP, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || host == "" || port == "" || !mailbox(from) || (username == "") != (password == "") {
+// NewSMTP validates cfg and returns a relay client.
+func NewSMTP(cfg SMTPConfig) (*SMTP, error) {
+	host, port, err := net.SplitHostPort(cfg.Addr)
+	if err != nil || host == "" || port == "" || !mailbox(cfg.From) ||
+		(cfg.Username == "") != (cfg.Password == "") || cfg.Timeout < 0 {
 		return nil, errors.New("accountmail: invalid relay settings")
 	}
-	return &SMTP{addr: addr, host: host, from: from, user: username, password: password, implicit: implicitTLS}, nil
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &SMTP{
+		addr:     cfg.Addr,
+		host:     host,
+		from:     cfg.From,
+		user:     cfg.Username,
+		password: cfg.Password,
+		implicit: cfg.ImplicitTLS,
+		timeout:  cmp.Or(cfg.Timeout, 15*time.Second),
+		roots:    cfg.RootCAs,
+		now:      now,
+	}, nil
 }
 
 // Send opens one TLS connection per message. Errors contain no relay text.
@@ -51,7 +91,7 @@ func (s *SMTP) Send(ctx context.Context, m account.Message) error {
 	if !mailbox(m.To) || strings.ContainsAny(m.Subject, "\r\n") {
 		return account.ErrDelivery
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.addr)
 	if err != nil {
@@ -78,7 +118,7 @@ func (s *SMTP) Send(ctx context.Context, m account.Message) error {
 	body := strings.ReplaceAll(strings.ReplaceAll(m.Body, "\r\n", "\n"), "\n", "\r\n")
 	data := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\n"+
 		"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n",
-		s.from, m.To, mime.QEncoding.Encode("utf-8", m.Subject), time.Now().Format(time.RFC1123Z), rand.Text(), domain, body)
+		s.from, m.To, mime.QEncoding.Encode("utf-8", m.Subject), s.now().Format(time.RFC1123Z), rand.Text(), domain, body)
 	if c.SendMail(s.from, []string{m.To}, strings.NewReader(data)) != nil {
 		return account.ErrDelivery
 	}

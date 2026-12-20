@@ -1,7 +1,9 @@
 // Package accountcli runs administrative account commands, so an
 // application can offer them as a subcommand such as "app user add alice".
 // It reads passwords from standard input or a file, never from arguments,
-// and never prints a password, hash, token or session.
+// and never prints a password, hash, token or session. It names an account
+// only after finding it, because an unknown username may be a password typed
+// in the wrong place.
 //
 //	err := accountcli.Run(ctx, accounts, os.Args[2:], os.Stdin, os.Stdout)
 //	if errors.Is(err, accountcli.ErrUsage) {
@@ -135,14 +137,14 @@ func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Read
 			}
 		}
 		if err != nil {
-			return failure("add", names[0], err, "invalid username, email, role or identity")
+			return failure("add", "", err, "invalid username, email, role or identity")
 		}
 		return say(stdout, "created %s\n", names[0])
 	}
 
 	id, err := svc.LookupID(ctx, names[0])
 	if err != nil {
-		return failure(cmd, names[0], err, "no such account")
+		return failure(cmd, "", err, "no such account")
 	}
 	var done string
 	switch cmd {
@@ -197,7 +199,8 @@ func say(w io.Writer, format string, args ...any) error {
 	return err
 }
 
-// failure explains an account error. The username is safe to show.
+// failure explains an account error. Pass a username only once it names an
+// account: an unknown one may be a password typed in the wrong place.
 func failure(cmd, username string, err error, denied string) error {
 	reason := "account storage unavailable"
 	switch {
@@ -209,6 +212,9 @@ func failure(cmd, username string, err error, denied string) error {
 		reason = denied
 	case errors.Is(err, account.ErrDenied):
 		reason = "request denied"
+	}
+	if username == "" {
+		return fmt.Errorf("%s: %s: %w", cmd, reason, err)
 	}
 	return fmt.Errorf("%s %q: %s: %w", cmd, username, reason, err)
 }

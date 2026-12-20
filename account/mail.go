@@ -82,20 +82,28 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 	raw := token()
 	until := s.now().Add(7 * 24 * time.Hour).Unix()
 	// Avoid a conflict on a different username or email silently repurposing a user.
-	res, err := s.db.ExecContext(ctx, `INSERT INTO authkit_users
+	var id string
+	err := s.db.QueryRowContext(ctx, `INSERT INTO authkit_users
         (id,username,email,role,link_digest,link_kind,link_until)
         VALUES ($1,$2,$3,$4,$5,'invite',$6)
         ON CONFLICT (email) DO UPDATE SET link_digest=excluded.link_digest,
             link_kind='invite',link_until=excluded.link_until
         WHERE authkit_users.username=excluded.username AND authkit_users.role=excluded.role
             AND authkit_users.disabled=0 AND authkit_users.password_hash IS NULL
-            AND authkit_users.issuer IS NULL`, token(), username, email, role, digest(raw), until)
-	if err := affected(res, err); err != nil {
+            AND authkit_users.issuer IS NULL RETURNING id`, token(), username, email, role, digest(raw), until).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	if err := s.deliverLink(ctx, raw, Message{email, "Account invitation",
+		"You have been invited to " + s.origin + " as " + username + ". Choose a password within seven days.\n\n" +
+			s.origin + "/auth/invite#" + raw + "\n\nIf you did not expect this invitation, ignore it."}); err != nil {
 		return err
 	}
-	return s.deliverLink(ctx, raw, Message{email, "Account invitation",
-		"You have been invited to " + s.origin + " as " + username + ". Choose a password within seven days.\n\n" +
-			s.origin + "/auth/invite#" + raw + "\n\nIf you did not expect this invitation, ignore it."})
+	s.emit(ctx, Event{Kind: "invited", Reason: "invite", UserID: id, Username: username, Role: role})
+	return nil
 }
 
 func (s *Service) issueReset(ctx context.Context, email string) error {

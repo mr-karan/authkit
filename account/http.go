@@ -126,6 +126,9 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind, role string
 	}
 	username := f.Get("username")
 	if !s.allow(r, kind, 20) || (kind == "login" && !s.charge("name:"+digest(normalize(username)), 10)) {
+		if kind == "login" {
+			s.failed(r.Context(), Event{Method: "password", Reason: "limited"}, ErrDenied)
+		}
 		http.Error(w, "Try again later", 429)
 		return
 	}

@@ -107,7 +107,7 @@ func TestEvents(t *testing.T) {
 	box.read(t, "Password changed")
 	rec.expect(t, now, "invited//invite/pat", "password_set//invite/pat", "password_set//reset/pat")
 
-	check(t, s.ProvisionOIDC(ctx, "sam", "", "member", oidcID("s-1")))
+	check(t, s.ProvisionOIDC(ctx, "sam", "sam@example.org", "member", oidcID("s-1")))
 	w := httptest.NewRecorder()
 	check(t, s.SignInOIDC(w, get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-1"}))
 	cookie(w.Result().Cookies()[0])

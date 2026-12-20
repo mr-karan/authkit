@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 )
 
 // Record is the administrative view of one account. It never carries a
@@ -63,11 +64,14 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM authkit_sessions WHERE user_id=$1", id); err != nil {
 		return ErrUnavailable
 	}
-	if err := affected(tx.ExecContext(ctx, "DELETE FROM authkit_users WHERE id=$1", id)); err != nil {
-		return err
+	var username string
+	err = tx.QueryRowContext(ctx, "DELETE FROM authkit_users WHERE id=$1 RETURNING username", id).Scan(&username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
 	}
-	if tx.Commit() != nil {
+	if err != nil || tx.Commit() != nil {
 		return ErrUnavailable
 	}
+	s.emit(ctx, Event{Kind: "deleted", UserID: id, Username: username})
 	return nil
 }

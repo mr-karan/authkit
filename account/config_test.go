@@ -44,7 +44,7 @@ func TestSessionLifetime(t *testing.T) {
 	id, err := s.LookupID(t.Context(), "sam")
 	check(t, err)
 	w := httptest.NewRecorder()
-	check(t, s.start(w, get(nil), credential{id: id, revision: 1}))
+	check(t, s.start(w, get(nil), credential{id: id, revision: 1}, Event{}))
 	ck := w.Result().Cookies()[0]
 	if ck.MaxAge != 3600 {
 		t.Fatalf("cookie MaxAge %d, want 3600", ck.MaxAge)
@@ -60,7 +60,7 @@ func TestSessionLifetime(t *testing.T) {
 	def, err := New(Config{DB: db, Origin: origin, CookieName: "app", Roles: roles})
 	check(t, err)
 	w = httptest.NewRecorder()
-	check(t, def.start(w, get(nil), credential{id: id, revision: 1}))
+	check(t, def.start(w, get(nil), credential{id: id, revision: 1}, Event{}))
 	if got := w.Result().Cookies()[0].MaxAge; got != 8*3600 {
 		t.Fatalf("default MaxAge %d, want 8h", got)
 	}

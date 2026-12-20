@@ -35,6 +35,9 @@ type credential struct {
 	revision int64
 }
 
+// verify checks a password. On ErrDenied, the credential still names the
+// matched active local account, if any, for the audit event. Never start a
+// session from it.
 func (s *Service) verify(ctx context.Context, username, password string) (credential, error) {
 	if !s.passwords || len(password) > 1024 {
 		return credential{}, ErrDenied
@@ -63,7 +66,7 @@ func (s *Service) verify(ctx context.Context, username, password string) (creden
 	}
 	ok, err := argon2id.ComparePasswordAndHash(password, stored)
 	if err != nil || !ok || c.id == "" {
-		return credential{}, ErrDenied
+		return credential{id: c.id}, ErrDenied
 	}
 	return c, nil
 }
@@ -98,20 +101,21 @@ func (s *Service) redeem(ctx context.Context, kind, raw, password string) error 
 		return err
 	}
 	// Recheck all predicates after hashing. The write is the sole consumption point.
-	var email string
+	var email, username string
 	err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET password_hash=$1,
         revision=revision+1,link_digest=NULL,link_until=NULL,link_kind=NULL
         WHERE id=$2 AND link_digest=$3 AND link_kind=$4 AND link_until>$5
         AND disabled=0 AND issuer IS NULL AND
         ((link_kind='invite' AND password_hash IS NULL) OR
-         (link_kind='reset' AND password_hash IS NOT NULL)) RETURNING email`,
-		hash, id, key, kind, s.now().Unix()).Scan(&email)
+         (link_kind='reset' AND password_hash IS NOT NULL)) RETURNING email,username`,
+		hash, id, key, kind, s.now().Unix()).Scan(&email, &username)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
+	s.emit(ctx, Event{Kind: "password_set", Reason: kind, UserID: id, Username: username})
 	if kind == "reset" {
 		s.enqueue(job{address: email, changed: true})
 	}
@@ -142,6 +146,7 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 	if err != nil {
 		return ErrUnavailable
 	}
+	s.emit(ctx, Event{Kind: "password_set", Reason: "change", UserID: user.ID, Username: user.Username})
 	s.enqueue(job{address: email, changed: true})
 	return nil
 }
@@ -168,6 +173,7 @@ func (s *Service) CreateLocal(ctx context.Context, username, email, role, passwo
 	if err != nil {
 		return "", err
 	}
+	s.emit(ctx, Event{Kind: "created", Reason: "local", UserID: id, Username: username, Role: role})
 	return id, nil
 }
 
@@ -180,16 +186,17 @@ func (s *Service) SetPassword(ctx context.Context, id, password string) error {
 	if err != nil {
 		return err
 	}
-	var email string
+	var email, username string
 	err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET password_hash=$1,revision=revision+1,
         link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$2 AND issuer IS NULL
-        RETURNING email`, hash, id).Scan(&email)
+        RETURNING email,username`, hash, id).Scan(&email, &username)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
+	s.emit(ctx, Event{Kind: "password_set", Reason: "admin", UserID: id, Username: username})
 	s.enqueue(job{address: email, changed: true})
 	return nil
 }

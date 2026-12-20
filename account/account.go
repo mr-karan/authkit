@@ -91,6 +91,10 @@ type Config struct {
 	// without sliding renewal. Zero means eight hours. Other values must lie
 	// between one minute and 30 days.
 	SessionLifetime time.Duration
+	// OnEvent receives sign-in outcomes and account changes after they
+	// commit. It runs synchronously on the request path, so it must return
+	// quickly and be safe for concurrent use. See Event.
+	OnEvent func(context.Context, Event)
 	// OnError receives bounded operational failures from the mail worker.
 	// It must be concurrency safe. No account or provider data is included.
 	OnError func(error)
@@ -107,6 +111,7 @@ type Service struct {
 	mailer         Mailer
 	reject         func(string) bool
 	report         func(error)
+	onEvent        func(context.Context, Event)
 	now            func() time.Time
 	lifetime       time.Duration
 	dummy          string
@@ -148,7 +153,7 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("account: session lifetime must be between one minute and 30 days")
 	}
 	s := &Service{db: cfg.DB, read: cmp.Or(cfg.ReadDB, cfg.DB), origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
-		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
+		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, onEvent: cfg.OnEvent, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
 	s.cookie = "__Host-" + cfg.CookieName
 	if !s.secure {
 		s.cookie = "dev-" + cfg.CookieName
@@ -220,9 +225,28 @@ func (s *Service) ProvisionOIDC(ctx context.Context, username, email, role strin
 	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil || id.Issuer == "" || id.Subject == "" {
 		return ErrDenied
 	}
-	return affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users
+	uid := rand.Text()
+	if err := affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users
         (id,username,email,role,issuer,subject) VALUES ($1,$2,$3,$4,$5,$6)
-        ON CONFLICT DO NOTHING`, rand.Text(), username, email, role, id.Issuer, id.Subject))
+        ON CONFLICT DO NOTHING`, uid, username, email, role, id.Issuer, id.Subject)); err != nil {
+		return err
+	}
+	s.emit(ctx, Event{Kind: "created", Method: "oidc", Reason: "provisioned", UserID: uid, Username: username,
+		Issuer: id.Issuer, Subject: id.Subject, Role: role})
+	return nil
+}
+
+// change updates one account row and reports the event to OnEvent.
+func (s *Service) change(ctx context.Context, e Event, query string, args ...any) error {
+	err := s.db.QueryRowContext(ctx, query+" RETURNING username", args...).Scan(&e.Username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	s.emit(ctx, e)
+	return nil
 }
 
 // SetRole is a privileged operation. Active sessions see changes on their next request.
@@ -230,19 +254,19 @@ func (s *Service) SetRole(ctx context.Context, id, role string) error {
 	if s.roles[role] == nil {
 		return ErrDenied
 	}
-	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET role=$1 WHERE id=$2
-        AND (password_hash IS NOT NULL OR issuer IS NOT NULL)`, role, id))
+	return s.change(ctx, Event{Kind: "role_changed", Reason: "admin", UserID: id, Role: role},
+		`UPDATE authkit_users SET role=$1 WHERE id=$2 AND (password_hash IS NOT NULL OR issuer IS NOT NULL)`, role, id)
 }
 
 // Disable invalidates all sessions and outstanding links in the same update.
 func (s *Service) Disable(ctx context.Context, id string) error {
-	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET disabled=1,revision=revision+1,
-        link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$1`, id))
+	return s.change(ctx, Event{Kind: "disabled", UserID: id}, `UPDATE authkit_users SET disabled=1,
+        revision=revision+1,link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$1`, id)
 }
 
 // RevokeAll invalidates every current session, including the caller's.
 func (s *Service) RevokeAll(ctx context.Context, id string) error {
-	return affected(s.db.ExecContext(ctx, `UPDATE authkit_users SET revision=revision+1 WHERE id=$1`, id))
+	return s.change(ctx, Event{Kind: "revoked", UserID: id}, `UPDATE authkit_users SET revision=revision+1 WHERE id=$1`, id)
 }
 
 // Purge removes expired or invalidated sessions and clears expired link digests.
@@ -279,5 +303,5 @@ func (s *Service) LookupID(ctx context.Context, username string) (string, error)
 // Enable restores a disabled account. Previous sessions and links stay invalid.
 // A pending user needs a new invitation.
 func (s *Service) Enable(ctx context.Context, id string) error {
-	return affected(s.db.ExecContext(ctx, "UPDATE authkit_users SET disabled=0 WHERE id=$1 AND disabled=1", id))
+	return s.change(ctx, Event{Kind: "enabled", UserID: id}, "UPDATE authkit_users SET disabled=0 WHERE id=$1 AND disabled=1", id)
 }

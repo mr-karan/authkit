@@ -48,32 +48,53 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 // SignInOIDC is a loginhttp.SignIn hook for verified callbacks. Accounts
 // must have been provisioned for this exact issuer and subject.
 func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
+	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
 	if id.Issuer == "" || id.Subject == "" {
+		e.Reason = "not_provisioned"
+		s.failed(r.Context(), e, ErrDenied)
 		return ErrDenied
 	}
 	var c credential
-	err := s.db.QueryRowContext(r.Context(), `SELECT id,revision FROM authkit_users
-        WHERE issuer=$1 AND subject=$2 AND disabled=0`, id.Issuer, id.Subject).Scan(&c.id, &c.revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrDenied
+	var disabled bool
+	err := s.db.QueryRowContext(r.Context(), `SELECT id,revision,username,disabled FROM authkit_users
+        WHERE issuer=$1 AND subject=$2`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &disabled)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		e.Reason, err = "not_provisioned", ErrDenied
+	case err != nil:
+		err = ErrUnavailable
+	case disabled:
+		e.UserID, e.Reason, err = c.id, "disabled", ErrDenied
+	default:
+		e.UserID, e.Reason = c.id, "disabled"
+		err = s.start(w, r, c, e)
 	}
 	if err != nil {
-		return ErrUnavailable
+		s.failed(r.Context(), e, err)
 	}
-	return s.start(w, r, c)
+	return err
 }
 
 // SignInPassword verifies credentials and rotates the current session.
 // Custom handlers must enforce rate limits and same-origin requests.
 func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, username, password string) error {
 	c, err := s.verify(r.Context(), username, password)
-	if err != nil {
-		return err
+	e := Event{Method: "password", Reason: "credentials", UserID: c.id}
+	if c.id != "" {
+		e.Username = normalize(username)
 	}
-	return s.start(w, r, c)
+	if err == nil {
+		err = s.start(w, r, c, e)
+	}
+	if err != nil {
+		s.failed(r.Context(), e, err)
+	}
+	return err
 }
 
-func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential) error {
+// start rotates the browser's session and reports the login. The reason
+// in e applies if the account changed since it was read.
+func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e Event) error {
 	ctx := r.Context()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -81,18 +102,18 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential) er
 	}
 	defer tx.Rollback()
 	raw := token()
-	var role string
 	err = tx.QueryRowContext(ctx, `INSERT INTO authkit_sessions (digest,expires,user_id,revision)
         SELECT $1,$2,id,revision FROM authkit_users WHERE id=$3 AND revision=$4 AND disabled=0
-        RETURNING (SELECT role FROM authkit_users WHERE id=user_id)`,
-		digest(raw), s.now().Add(s.lifetime).Unix(), c.id, c.revision).Scan(&role)
+        RETURNING (SELECT role FROM authkit_users WHERE id=user_id),
+            (SELECT username FROM authkit_users WHERE id=user_id)`,
+		digest(raw), s.now().Add(s.lifetime).Unix(), c.id, c.revision).Scan(&e.Role, &e.Username)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
-	if s.roles[role] == nil {
+	if s.roles[e.Role] == nil {
 		return ErrDenied
 	}
 	if old := s.cookieValue(r); old != "" {
@@ -104,14 +125,22 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential) er
 		return ErrUnavailable
 	}
 	s.setCookie(w, raw)
+	e.Kind, e.Reason, e.UserID = "login", "", c.id
+	s.emit(ctx, e)
 	return nil
 }
 
 // Logout invalidates the presented session. Call only after CSRF checks.
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	if raw := s.cookieValue(r); raw != "" {
-		if _, err := s.db.ExecContext(r.Context(), "DELETE FROM authkit_sessions WHERE digest=$1", digest(raw)); err != nil {
+		e := Event{Kind: "logout"}
+		err := s.db.QueryRowContext(r.Context(), `DELETE FROM authkit_sessions WHERE digest=$1
+            RETURNING user_id,(SELECT username FROM authkit_users WHERE id=user_id)`, digest(raw)).Scan(&e.UserID, &e.Username)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return ErrUnavailable
+		}
+		if err == nil {
+			defer s.emit(r.Context(), e)
 		}
 	}
 	s.setCookie(w, "")

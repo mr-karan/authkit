@@ -118,7 +118,8 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// Authenticate loads the session and current role from the primary database.
+// Authenticate loads the session and current role from ReadDB, or DB when
+// ReadDB is nil.
 func (s *Service) Authenticate(r *http.Request) (User, error) {
 	raw := s.cookieValue(r)
 	if raw == "" {
@@ -126,7 +127,7 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 	}
 	var u User
 	var local bool
-	err := s.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.email,u.role,u.issuer IS NULL
+	err := s.read.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.email,u.role,u.issuer IS NULL
         FROM authkit_sessions s JOIN authkit_users u ON u.id=s.user_id
         WHERE s.digest=$1 AND s.expires>$2 AND s.revision=u.revision AND u.disabled=0`,
 		digest(raw), s.now().Unix()).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &local)

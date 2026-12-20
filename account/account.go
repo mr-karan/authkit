@@ -66,7 +66,13 @@ var (
 // Config describes a single app. Use a trusted HTTPS origin without a path.
 // Development permits HTTP on 127.0.0.1, localhost or [::1] only.
 type Config struct {
-	DB          *sql.DB
+	DB *sql.DB
+	// ReadDB optionally serves Authenticate, LookupID and List, so session
+	// checks do not wait for a single-writer DB pool. It must read the same
+	// database as DB and see every committed write at once, such as a second
+	// SQLite pool on the same file. Never use an asynchronous replica: a
+	// revoked session could stay valid until the replica catches up.
+	ReadDB      *sql.DB
 	Origin      string
 	CookieName  string
 	Development bool
@@ -93,7 +99,7 @@ type Config struct {
 // Service owns a bounded mail worker when local passwords are enabled.
 // Close it before closing the application database.
 type Service struct {
-	db             *sql.DB
+	db, read       *sql.DB
 	origin, cookie string
 	secure         bool
 	roles          map[string]map[string]bool
@@ -141,7 +147,7 @@ func New(cfg Config) (*Service, error) {
 	if lifetime < time.Minute || lifetime > 30*24*time.Hour {
 		return nil, errors.New("account: session lifetime must be between one minute and 30 days")
 	}
-	s := &Service{db: cfg.DB, origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
+	s := &Service{db: cfg.DB, read: cmp.Or(cfg.ReadDB, cfg.DB), origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
 		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
 	s.cookie = "__Host-" + cfg.CookieName
 	if !s.secure {
@@ -260,7 +266,7 @@ func (s *Service) Purge(ctx context.Context) error {
 // including revoking an unclaimed invitation. Do not expose it publicly.
 func (s *Service) LookupID(ctx context.Context, username string) (string, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, "SELECT id FROM authkit_users WHERE username=$1", normalize(username)).Scan(&id)
+	err := s.read.QueryRowContext(ctx, "SELECT id FROM authkit_users WHERE username=$1", normalize(username)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrDenied
 	}

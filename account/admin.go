@@ -25,7 +25,7 @@ type Record struct {
 // List returns every account ordered by username, for administrative tools.
 // Do not expose it publicly.
 func (s *Service) List(ctx context.Context) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,username,COALESCE(email,''),role,disabled,
+	rows, err := s.read.QueryContext(ctx, `SELECT id,username,COALESCE(email,''),role,disabled,
         COALESCE(issuer,''),COALESCE(subject,''),oidc_groups,
         issuer IS NULL AND password_hash IS NULL FROM authkit_users ORDER BY username`)
 	if err != nil {

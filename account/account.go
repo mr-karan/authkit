@@ -56,6 +56,9 @@ var (
 	ErrPassword = errors.New("account: password rejected")
 	// ErrDelivery means the mail transport failed.
 	ErrDelivery = errors.New("account: delivery failed")
+	// ErrConflict means another account already uses the username, email
+	// address or OIDC identity.
+	ErrConflict = errors.New("account: username, email or identity already in use")
 	// ErrUnavailable indicates a storage or capacity failure.
 	ErrUnavailable = errors.New("account: unavailable")
 )
@@ -68,8 +71,12 @@ type Config struct {
 	CookieName  string
 	Development bool
 	Roles       map[string][]string
-	// Mailer enables local invitations, password login and recovery.
-	// Leave nil for OIDC-only deployments.
+	// Passwords enables password sign-in for local accounts, the
+	// /auth/login and /auth/change forms, and sessions of local accounts.
+	// Administrators set passwords with CreateLocal and SetPassword.
+	Passwords bool
+	// Mailer adds email invitations and password recovery. It requires
+	// Passwords. Leave nil when there is no mail relay.
 	Mailer Mailer
 	// RejectPassword optionally checks a local breached-password blocklist.
 	// Never log the supplied password or send it to a remote service.
@@ -90,6 +97,7 @@ type Service struct {
 	origin, cookie string
 	secure         bool
 	roles          map[string]map[string]bool
+	passwords      bool
 	mailer         Mailer
 	reject         func(string) bool
 	report         func(error)
@@ -126,12 +134,15 @@ func New(cfg Config) (*Service, error) {
 		cfg.DB == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
 		return nil, errors.New("account: invalid origin, database, cookie name or roles")
 	}
+	if cfg.Mailer != nil && !cfg.Passwords {
+		return nil, errors.New("account: Mailer requires Passwords")
+	}
 	lifetime := cmp.Or(cfg.SessionLifetime, 8*time.Hour)
 	if lifetime < time.Minute || lifetime > 30*24*time.Hour {
 		return nil, errors.New("account: session lifetime must be between one minute and 30 days")
 	}
 	s := &Service{db: cfg.DB, origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
-		mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
+		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
 	s.cookie = "__Host-" + cfg.CookieName
 	if !s.secure {
 		s.cookie = "dev-" + cfg.CookieName
@@ -148,11 +159,13 @@ func New(cfg Config) (*Service, error) {
 			s.roles[role][action] = true
 		}
 	}
-	if s.mailer != nil {
+	if s.passwords {
 		s.dummy, err = argon2id.CreateHash(rand.Text(), &params)
 		if err != nil {
 			return nil, ErrUnavailable
 		}
+	}
+	if s.mailer != nil {
 		s.jobs = make(chan job, 64)
 		ctx, cancel := context.WithCancel(context.Background())
 		s.cancel = cancel

@@ -137,7 +137,7 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 		return User{}, ErrUnavailable
 	}
 	u.grants = s.roles[u.Role]
-	if u.grants == nil || (local && s.mailer == nil) {
+	if u.grants == nil || (local && !s.passwords) {
 		return User{}, ErrDenied
 	}
 	return u, nil

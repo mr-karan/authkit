@@ -46,27 +46,29 @@ func (s *Service) Routes() http.Handler {
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
+	forms := map[string]string{}
+	if s.passwords {
+		forms["login"], forms["change"] = "Sign in", "Change password"
+	}
 	if s.mailer != nil {
-		for kind, title := range map[string]string{
-			"login": "Sign in", "forgot": "Forgot password", "invite": "Accept invitation",
-			"reset": "Reset password", "change": "Change password",
-		} {
-			h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.Method {
-				case "GET", "HEAD":
-					render(w, kind, title)
-				case "POST":
-					s.post(w, r, kind, "")
-				default:
-					w.Header().Set("Allow", "GET, HEAD, POST")
-					http.Error(w, "Method not allowed", 405)
-				}
-			}))
-			if kind == "change" {
-				h = s.RequireLogin(h)
+		forms["forgot"], forms["invite"], forms["reset"] = "Forgot password", "Accept invitation", "Reset password"
+	}
+	for kind, title := range forms {
+		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case "GET", "HEAD":
+				render(w, kind, title)
+			case "POST":
+				s.post(w, r, kind, "")
+			default:
+				w.Header().Set("Allow", "GET, HEAD, POST")
+				http.Error(w, "Method not allowed", 405)
 			}
-			mux.Handle("/auth/"+kind, h)
+		}))
+		if kind == "change" {
+			h = s.RequireLogin(h)
 		}
+		mux.Handle("/auth/"+kind, h)
 	}
 	return s.protect(mux)
 }

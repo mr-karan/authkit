@@ -68,7 +68,7 @@ func run() error {
 
 	accounts, err := account.New(account.Config{
 		DB: db, Origin: origin, CookieName: "demo", Development: true,
-		Mailer: mailbox(inbox),
+		Passwords: true, Mailer: mailbox(inbox),
 		Roles: map[string][]string{
 			"member": {"reports.read"},
 			"admin":  {"reports.read", "accounts.invite.member"},

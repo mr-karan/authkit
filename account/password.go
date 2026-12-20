@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"unicode/utf8"
@@ -35,7 +36,7 @@ type credential struct {
 }
 
 func (s *Service) verify(ctx context.Context, username, password string) (credential, error) {
-	if s.mailer == nil || len(password) > 1024 {
+	if !s.passwords || len(password) > 1024 {
 		return credential{}, ErrDenied
 	}
 	var c credential
@@ -135,6 +136,54 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 	err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET password_hash=$1,revision=revision+1,
         link_digest=NULL,link_until=NULL,link_kind=NULL WHERE id=$2 AND revision=$3
         AND disabled=0 AND issuer IS NULL RETURNING email`, hash, c.id, c.revision).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	s.enqueue(job{address: email, changed: true})
+	return nil
+}
+
+// CreateLocal is a privileged operation that adds an active local account
+// with an administrator-chosen password. It needs no mailer. The email
+// address is required and unique. It returns the new account ID, or
+// ErrConflict when the username or email is taken.
+func (s *Service) CreateLocal(ctx context.Context, username, email, role, password string) (string, error) {
+	username, email = normalize(username), normalize(email)
+	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
+		return "", ErrDenied
+	}
+	hash, err := s.hash(password)
+	if err != nil {
+		return "", err
+	}
+	id := rand.Text()
+	err = affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users (id,username,email,role,password_hash)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, id, username, email, role, hash))
+	if errors.Is(err, ErrDenied) {
+		return "", ErrConflict
+	}
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// SetPassword is a privileged operation that replaces the password of a
+// local account, including a pending invitation, without the old password.
+// It ends every session and cancels outstanding links in the same update.
+// OIDC accounts never get a password.
+func (s *Service) SetPassword(ctx context.Context, id, password string) error {
+	hash, err := s.hash(password)
+	if err != nil {
+		return err
+	}
+	var email string
+	err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET password_hash=$1,revision=revision+1,
+        link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$2 AND issuer IS NULL
+        RETURNING email`, hash, id).Scan(&email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}

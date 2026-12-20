@@ -175,9 +175,10 @@ func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Read
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	var names []string
 	for {
-		if err := fs.Parse(args); err != nil {
-			// The flag package names the flag but never its value.
-			return nil, usage(err.Error())
+		if fs.Parse(args) != nil {
+			// The flag error can quote a value, such as a password given
+			// to a boolean flag, so it is never shown.
+			return nil, usage("unknown or malformed flag")
 		}
 		args = fs.Args()
 		if len(args) == 0 {

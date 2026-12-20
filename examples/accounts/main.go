@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/mr-karan/authkit/account"
@@ -123,10 +124,16 @@ func run() error {
 }
 
 func registerOIDC(ctx context.Context, mux *http.ServeMux, accounts *account.Service) error {
-	issuer := os.Getenv("OIDC_ISSUER")
-	id := login.ExternalID{Issuer: issuer, Subject: os.Getenv("OIDC_SUBJECT")}
-	if err := accounts.ProvisionOIDC(ctx, "colleague", "colleague@example.org", "member", id); err != nil {
-		return err
+	issuer, domain := os.Getenv("OIDC_ISSUER"), os.Getenv("OIDC_DOMAIN")
+	// Admit verified addresses in one domain as members, creating the
+	// account on first sign-in. The local part becomes the username.
+	admit := func(_ context.Context, id login.Identity) (account.Admission, error) {
+		email, ok := id.VerifiedEmail()
+		if !ok || !login.DomainIn(email, []string{domain}) {
+			return account.Admission{}, errors.New("not admitted")
+		}
+		name, _, _ := strings.Cut(email, "@")
+		return account.Admission{Username: name, Email: email, Role: "member", Create: true}, nil
 	}
 	store, err := attempt.NewMemory(128)
 	if err != nil {
@@ -137,13 +144,13 @@ func registerOIDC(ctx context.Context, mux *http.ServeMux, accounts *account.Ser
 		Providers: []login.Provider{{
 			Key: "work", Issuer: issuer, ClientID: os.Getenv("OIDC_CLIENT_ID"),
 			CallbackURL: origin + "/callback", Auth: login.PublicClient(),
-			ReturnPrefix: "/reports", Fallback: "/reports",
+			Scopes: []string{"email"}, ReturnPrefix: "/reports", Fallback: "/reports",
 		}},
 	}, store)
 	if err != nil {
 		return err
 	}
-	start, finish, err := loginhttp.New(client).Handlers("work", accounts.SignInOIDC,
+	start, finish, err := loginhttp.New(client).WithStartLimit(5, 20).Handlers("work", accounts.AdmitOIDC(admit),
 		func(w http.ResponseWriter, r *http.Request, err error) { http.Error(w, "Sign-in failed", 403) })
 	if err != nil {
 		return err

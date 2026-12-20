@@ -113,7 +113,7 @@ Both handlers use `net/http`. To integrate with existing routes, custom error pa
 go get github.com/mr-karan/authkit/account@latest
 ```
 
-Apply the steps in `account.Migrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations). It creates `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
+Apply the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations), with instructions in each step's header. SQLite step 2 needs foreign keys off: see [applying migrations](docs/cookbook/operations.md#apply-migrations). The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
 
 ```go
 package web
@@ -181,7 +181,7 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 
 - **Pick durable storage for multiple replicas.** One process can use `attempt.NewMemory` if losing unfinished OIDC logins on restart is acceptable. Multiple replicas need a shared [SQL attempt store](docs/storage.md). Authkit never applies migrations.
 - **Lock down origin, TLS and headers.** Serve over HTTPS, enforce the public host at the edge, use a distinct cookie prefix or cookie name per app and preserve the browser `Origin` header on unsafe methods.
-- **Rate-limit and clean up.** Rate-limit OIDC starts with `loginhttp`'s `WithStartLimit`, and at the edge when several replicas share the load. Schedule `store.Purge` for SQL attempt stores and `accounts.Purge` for the account service.
+- **Rate-limit and clean up.** `loginhttp`'s `WithStartLimit` caps the total rate of OIDC starts per process. It limits load, not abuse: pair it with a per-IP limit at the edge. Schedule `store.Purge` for SQL attempt stores and `accounts.Purge` for the account service.
 - **Keep secrets out of telemetry.** Exclude callback queries, cookies, request bodies, reset URLs and mail bodies from logs, traces and error reports.
 - **Review the checklists.** Follow the [OIDC deployment checklist](docs/integration.md#deployment-checklist) for reverse proxies, claim provenance and session rotation, and the [account deployment checklist](docs/cookbook/operations.md) for limits, monitoring and rollout.
 

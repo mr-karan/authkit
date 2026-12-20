@@ -42,7 +42,7 @@ Begin reads the optional `next` query field. On success it sets a cookie and sen
 
 ### Limit sign-in starts
 
-Each start writes a pending attempt. `loginhttp.New(client).WithStartLimit(perSecond, burst)` returns a `Web` whose `Begin` and start handler share one token bucket per process, across clients and providers. Over the limit, `Begin` returns a `*login.Failure` with `Kind: login.Limited` and `Reason: "rate_limited"` and writes nothing. The start handler also sets `Retry-After` before calling `failed`. Add an edge limit when several replicas share the load.
+Each start writes a pending attempt. `loginhttp.New(client).WithStartLimit(perSecond, burst)` returns a `Web` whose `Begin` and start handler share one token bucket per process, across clients and providers. Over the limit, `Begin` returns a `*login.Failure` with `Kind: login.Limited` and `Reason: "rate_limited"` and writes nothing. The start handler also sets `Retry-After` before calling `failed`. The bucket caps load on the attempt store and provider, not abuse: one client can spend it and delay everyone. Pair it with a per-IP limit at the edge.
 
 ```go
 result, err := web.Finish(w, r, "work")

@@ -129,7 +129,7 @@ func (p *provider) destination(raw string) string {
 // and fallback otherwise. A safe destination is a clean absolute path with an
 // optional query and at most 2048 bytes. It refuses absolute and
 // scheme-relative URLs, backslashes, control characters, dot segments and
-// percent-encoded path bytes. The path must equal prefix or continue it at a
+// non-canonical percent-encoding, such as an encoded slash or "%61". The path must equal prefix or continue it at a
 // segment boundary. The fragment is dropped. Use "/" as prefix to allow any
 // local path. Providers apply the same check to the next query field.
 func ReturnPath(prefix, fallback, raw string) string {

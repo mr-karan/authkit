@@ -5,11 +5,53 @@
 ## Before enabling login
 
 - **Choose the right schema.** The [account schema](../../account/migrations) assumes one app, unique usernames, unique email addresses where present, one global role and one login method per account. If those assumptions do not fit, keep your account store and use [the protocol packages](../integration.md). Authkit does not import existing users, password hashes or active sessions.
-- **Apply migrations in order.** `account.Migrations` lists the schema steps. Apply each once, in order, through your runner, and record the count. An upgrade applies the steps past that count. Step 2 rebuilds `authkit_users` to make email optional for OIDC accounts and add the groups snapshot. It keeps accounts, passwords and links, and ends every session.
+- **Apply migrations in order.** See [apply migrations](#apply-migrations).
 - **Register the browser origin.** Use the canonical lower-case HTTPS origin without a default port, path or trailing slash. Serve built-in forms under `/auth/` on that host. Enforce the public host at your proxy. Give every app its own cookie name. Local development permits HTTP on 127.0.0.1, localhost or [::1] with `Development: true`, the same hosts as the OIDC loopback option.
 - **Preserve browser headers.** The account handlers use Go's cross-origin protection and require one exact `Origin` on unsafe methods. Missing, null and foreign origins are denied. Keep GET, HEAD and OPTIONS free of application mutations. Keep the forms' `same-origin` referrer policy. The [Fetch standard](https://fetch.spec.whatwg.org/#append-a-request-origin-header) describes how a stricter no-referrer policy can suppress the origin on a form POST.
 - **Protect secrets.** Disable request-body, cookie, SQL parameter, reset URL and mail-body logging in proxies, tracing and error reports. Keep SMTP credentials in your secret store. Use trusted configuration for issuer, callback, public origin and SMTP destination.
 - **Plan capacity.** Use the primary database, synchronized clocks and one role configuration across replicas. Include a bounded busy timeout on SQLite connections. For OIDC, install the separate [attempt schema](../storage.md) when using an SQL attempt store. Keep sign-in endpoints rate-limited. Use `ReadDB` when a single-writer pool would delay session checks.
+
+## Apply migrations
+
+`account.SQLiteMigrations` and `account.PostgresMigrations` list the schema steps for each engine. Apply each step once, in order, in its own transaction, and record the count. An upgrade applies the steps past that count. Released steps never change. Each file in [account/migrations](../../account/migrations) explains its step in its header.
+
+Step 2 makes email optional for OIDC accounts and adds the groups snapshot. It keeps accounts, passwords, links, sessions and application rows that reference `authkit_users(id)`.
+
+- **PostgreSQL** alters the table in place. Application foreign keys, views and constraint names stay as they are. Apply it like any other step.
+- **SQLite** cannot drop `NOT NULL` in place, so the step rebuilds `authkit_users` with [SQLite's procedure for other table changes](https://www.sqlite.org/lang_altertable.html#otheralter). With foreign keys on, dropping the old table would cascade into your tables or null their references, so the step refuses to run and fails with `turn PRAGMA foreign_keys off before this step`. Apply it on one dedicated connection:
+
+```go
+conn, err := db.Conn(ctx)
+if err != nil {
+    return err
+}
+defer conn.Close()
+// The pragma has no effect inside a transaction.
+if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+    return err
+}
+defer conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON")
+// Drop your views and triggers that name authkit_users here.
+tx, err := conn.BeginTx(ctx, nil)
+if err != nil {
+    return err
+}
+defer tx.Rollback()
+if _, err := tx.ExecContext(ctx, account.SQLiteMigrations[1]); err != nil {
+    return err
+}
+var broken int
+err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&broken)
+if err != nil || broken != 0 {
+    return fmt.Errorf("foreign key check: %d rows, %v", broken, err)
+}
+if err := tx.Commit(); err != nil {
+    return err
+}
+// Recreate the views and triggers, and record the step.
+```
+
+SQLite refuses to rename a table under a view or trigger that names it, so drop yours before the step and recreate them after. Without that, the step fails and changes nothing. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
 
 ## Operating limits
 
@@ -19,7 +61,7 @@
 | Forgot password | 10 requests per source per minute. The same public 202 is returned when throttled. The database enforces a five-minute per-account cooldown across replicas. |
 | Source address | `RemoteAddr`, grouping IPv6 by /64. The service ignores forwarding headers. Configure a trusted proxy adapter before authkit if the Go server sees only the proxy IP. |
 | Limiter capacity | 8,192 keys per process per window. New keys are denied at capacity. Use an edge limiter for distributed deployments. |
-| OIDC starts | None by default. `loginhttp.New(client).WithStartLimit(perSecond, burst)` adds one token bucket per process. Over the limit, starts fail with `login.Limited` and `Retry-After`. |
+| OIDC starts | None by default. `loginhttp.New(client).WithStartLimit(perSecond, burst)` adds one token bucket per process, shared by every client. It caps load, not abuse: one client can use it up. Pair it with a per-IP limit at the edge. Over the limit, starts fail with `login.Limited` and `Retry-After`. |
 | Password hashing | Two concurrent jobs per service. Excess work returns 503. Benchmark on your hardware. |
 | Recovery and change mail | One worker, 64 waiting jobs, 20-second context per job. Overflow reports `ErrUnavailable` through `OnError` when configured. |
 | Session cleanup | Schedule `accounts.Purge(ctx)` periodically, for example every 15 minutes. This removes expired and stale sessions and clears expired link digests. Expiry does not depend on cleanup. |

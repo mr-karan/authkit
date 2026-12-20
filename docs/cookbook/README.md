@@ -26,7 +26,7 @@ Open the invitation in the private mail directory printed at startup. Set a pass
 
 ## Mount the account service
 
-First add the steps in `account.Migrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [account/migrations](../../account/migrations) for review. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
+First add the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [account/migrations](../../account/migrations) for review. On SQLite, apply step 2 with foreign keys off, as [the operations guide](operations.md#apply-migrations) describes. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
 
 This setup enables passwords and accepts an optional mail transport, so tests can supply an inbox and deployments can use [SMTP](passwords.md#connect-an-smtp-relay).
 
@@ -143,6 +143,8 @@ mux.HandleFunc("GET /auth/sso", start)
 mux.HandleFunc("GET /auth/callback", callback)
 ```
 
+`WithStartLimit(10, 50)` is one token bucket shared by every visitor in this process. It caps the load that sign-in starts put on the attempt store and the provider, not abuse: one client can spend the whole budget and lock everyone else out of SSO for a moment. Pair it with a per-IP limit at your proxy or edge.
+
 The more specific paths take precedence over `/auth/` on `http.ServeMux`. Define `failed` to handle [protocol failures](../integration.md#handle-failures), your own admission errors, `account.ErrDenied`, `account.ErrConflict` and `account.ErrUnavailable`.
 
 - **The key is the exact issuer and subject.** Email equality never links an OIDC identity to another account.
@@ -169,7 +171,7 @@ accounts, err := account.New(account.Config{
         "admin":  {"reports.read", "reports.edit"},
     },
     Render: func(w http.ResponseWriter, r *http.Request, p account.Page) {
-        if p.Kind == "error" && p.Status == http.StatusUnauthorized {
+        if p.Kind == account.PageError && p.Status == http.StatusUnauthorized {
             http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(p.Next), http.StatusSeeOther)
             return
         }
@@ -207,7 +209,7 @@ The `account.html` template switches on `.Kind`. The login page posts the passwo
 {{end}}
 ```
 
-- **Pages.** `Render` receives every account page: `login`, `logout`, `change`, `forgot`, `invite`, `reset`, `send` and `error`. Write `p.Status`. A failed form comes back with its status and a generic `Message`. With `Render`, `GET /auth/login` is served even when `Passwords` is off, so an SSO-only app can use the same page. The `invite` and `reset` pages set `Link`: copy the built-in fragment script with `p.Nonce`.
+- **Pages.** `Render` receives every account page, named by the `account.PageKind` constants: `PageLogin`, `PageLogout`, `PageChange`, `PageForgot`, `PageInvite`, `PageReset`, `PageSend` and `PageError`. Write `p.Status`. A failed form comes back with its status and a generic `Message`. With `Render`, `GET /auth/login` is served even when `Passwords` is off, so an SSO-only app can use the same page. The `invite` and `reset` pages set `Link`: copy the built-in fragment script with `p.Nonce`.
 - **Return path.** `/auth/login?next=` and the posted `next` field pass through `login.ReturnPath` with `ReturnPrefix` and `Fallback`. Absolute URLs, `//host` paths, backslashes, dot segments, encoded slashes and control characters fall back. Give the OIDC provider the same `ReturnPrefix`.
 - **Refusals.** `Require` and `RequireLogin` render `error` pages with 401, 403 or 503. `Next` holds the refused GET path, so the redirect above returns there after sign-in.
 - **Your own handlers.** Wrap state-changing handlers that call `Authenticate` in `accounts.Protect`. It requires one exact `Origin` on unsafe methods and refuses cross-site `Sec-Fetch-Site`.
@@ -224,7 +226,7 @@ mux.Handle("POST /reports/{id}/archive", accounts.Protect(http.HandlerFunc(
     })))
 ```
 
-- **Audit.** `OnEvent` receives `login`, `login_failed`, `logout`, `created`, `invited`, `password_set`, `role_changed`, `revoked`, `disabled`, `enabled` and `deleted`, with the method, account, reason and time. Events never carry passwords, cookies, tokens, link secrets or email addresses. A failed password sign-in names the account only when the username matched one. The hook runs synchronously after the change commits, so keep it fast.
+- **Audit.** `OnEvent` receives an `account.Event` with an `EventKind` (`EventLogin`, `EventLoginFailed`, `EventLogout`, `EventCreated`, `EventInvited`, `EventPasswordSet`, `EventRoleChanged`, `EventRevoked`, `EventDisabled`, `EventEnabled` or `EventDeleted`), the method, account, time and a `Reason` constant. The constants in [account/codes.go](../../account/codes.go) list every value. Events never carry passwords, cookies, tokens, link secrets or email addresses. A failed password sign-in names the account only when the username matched one. The hook runs synchronously after the change commits, so keep it fast.
 
 ## Continue with the recipes
 

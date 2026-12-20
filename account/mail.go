@@ -181,8 +181,9 @@ func (s *Service) worker(ctx context.Context) {
 // Repeating a pending invitation with the same address, name and role rotates
 // the link. Active or disabled accounts can never be invited over.
 func (s *Service) Invite(ctx context.Context, username, email, role string) error {
-	username, email = normalize(username), normalize(email)
-	if s.mailer == nil || s.links == nil || !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
+	username, okUser := NormalizeUsername(username)
+	email, okEmail := NormalizeEmail(email)
+	if s.mailer == nil || s.links == nil || !okUser || !okEmail || s.roles[role] == nil {
 		return ErrDenied
 	}
 	uid, err := s.genID()
@@ -219,7 +220,8 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 }
 
 func (s *Service) issueReset(ctx context.Context, email string) error {
-	if s.links == nil || !validEmail(email) {
+	email, ok := NormalizeEmail(email)
+	if s.links == nil || !ok {
 		return nil
 	}
 	raw := token()

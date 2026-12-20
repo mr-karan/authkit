@@ -12,11 +12,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/mail"
-	"net/url"
 	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -193,12 +190,6 @@ var loopback = []string{"127.0.0.1", "localhost", "::1"}
 
 var label = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 
-func validEmail(s string) bool {
-	a, err := mail.ParseAddress(s)
-	return err == nil && a.Address == s && a.Name == "" && len(s) <= 254 &&
-		strings.Count(s, "@") == 1 && strings.IndexFunc(s, func(r rune) bool { return r < 33 || r > 126 }) < 0
-}
-
 func normalize(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 func validID(id string) bool {
@@ -220,14 +211,11 @@ func mapStoreError(err error) error {
 }
 
 func parseOrigin(raw string, dev bool) (bool, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != raw ||
-		u.Host != strings.ToLower(u.Host) || strings.HasSuffix(u.Host, ":") ||
-		(u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") ||
-		(u.Scheme != "https" && !(dev && u.Scheme == "http" && slices.Contains(loopback, u.Hostname()))) {
+	_, isDev, err := ParseOrigin(raw)
+	if err != nil || (isDev && !dev) {
 		return false, errors.New("account: invalid origin")
 	}
-	return u.Scheme == "https", nil
+	return !isDev, nil
 }
 
 func parseRoles(in map[string][]string) (map[string]map[string]bool, error) {
@@ -461,9 +449,14 @@ func (s *Service) genID() (string, error) {
 // The email address is optional. It returns ErrConflict when the username,
 // email or identity is taken.
 func (s *Service) ProvisionOIDC(ctx context.Context, username, email, role string, id login.ExternalID) error {
-	username, email = normalize(username), normalize(email)
-	if !label.MatchString(username) || (email != "" && !validEmail(email)) || s.roles[role] == nil ||
-		id.Issuer == "" || id.Subject == "" {
+	username, okUser := NormalizeUsername(username)
+	okEmail := true
+	if strings.TrimSpace(email) != "" {
+		email, okEmail = NormalizeEmail(email)
+	} else {
+		email = ""
+	}
+	if !okUser || !okEmail || s.roles[role] == nil || id.Issuer == "" || id.Subject == "" {
 		return ErrDenied
 	}
 	uid, err := s.genID()

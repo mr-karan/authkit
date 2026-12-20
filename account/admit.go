@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
@@ -80,11 +78,11 @@ func cleanGroups(groups []string) ([]string, bool) {
 		return nil, true
 	}
 	groups = slices.Compact(slices.Sorted(slices.Values(groups)))
-	if len(groups) > 1024 {
+	if len(groups) > MaxGroups {
 		return nil, false
 	}
 	for _, g := range groups {
-		if len(g) == 0 || len(g) > 256 || !utf8.ValidString(g) || strings.IndexFunc(g, unicode.IsControl) >= 0 {
+		if !ValidGroup(g) {
 			return nil, false
 		}
 	}
@@ -93,10 +91,13 @@ func cleanGroups(groups []string) ([]string, bool) {
 
 // admit finds or creates the account for id and applies the admission.
 func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *Event) (credential, error) {
-	a.Username, a.Email = normalize(a.Username), normalize(a.Email)
 	groups, ok := cleanGroups(a.Groups)
-	if a.Email != "" {
-		ok = ok && validEmail(a.Email)
+	if strings.TrimSpace(a.Email) != "" {
+		var okEmail bool
+		a.Email, okEmail = NormalizeEmail(a.Email)
+		ok = ok && okEmail
+	} else {
+		a.Email = ""
 	}
 	if !ok || (a.Role != "" && s.roles[a.Role] == nil) {
 		e.Reason = ReasonInvalidAdmission
@@ -109,10 +110,12 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 				e.Reason = ReasonNotProvisioned
 				return credential{}, ErrDenied
 			}
-			if !label.MatchString(a.Username) || a.Role == "" {
+			username, okUser := NormalizeUsername(a.Username)
+			if !okUser || a.Role == "" {
 				e.Reason = ReasonInvalidAdmission
 				return credential{}, ErrDenied
 			}
+			a.Username = username
 			uid, err := s.genID()
 			if err != nil {
 				return credential{}, err

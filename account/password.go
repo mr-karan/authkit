@@ -115,8 +115,9 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 // address is required and unique. It returns the new account ID, or
 // ErrConflict when the username or email is taken.
 func (s *Service) CreateLocal(ctx context.Context, username, email, role, password string) (string, error) {
-	username, email = normalize(username), normalize(email)
-	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
+	username, okUser := NormalizeUsername(username)
+	email, okEmail := NormalizeEmail(email)
+	if !okUser || !okEmail || s.roles[role] == nil {
 		return "", ErrDenied
 	}
 	hash, err := s.hash(ctx, password)

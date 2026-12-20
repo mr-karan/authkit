@@ -346,13 +346,13 @@ func New(cfg Config) (*Service, error) {
 			s.roles[role][action] = true
 		}
 	}
-	if s.passwords {
-		if s.hasher == nil {
-			s.hasher, err = NewArgon2id(Argon2idConfig{})
-			if err != nil {
-				return nil, ErrUnavailable
-			}
+	if s.hasher == nil {
+		s.hasher, err = NewArgon2id(Argon2idConfig{})
+		if err != nil {
+			return nil, ErrUnavailable
 		}
+	}
+	if s.passwords {
 		s.dummy, err = s.hasher.Hash(context.Background(), rand.Text())
 		if err != nil {
 			return nil, ErrUnavailable

@@ -143,6 +143,15 @@ func TestPasswordsSwitch(t *testing.T) {
 			t.Fatalf("%s served with passwords off: %d", path, w.Code)
 		}
 	}
+
+	// Pre-provisioning and resetting local passwords still work while Passwords is false.
+	bobPW, nextPW := rand.Text(), rand.Text()
+	bobID, err := off.CreateLocal(ctx, "bob", "bob@example.org", "member", bobPW)
+	check(t, err)
+	check(t, off.SetPassword(ctx, bobID, nextPW))
+	if err := off.SignInPassword(httptest.NewRecorder(), get(nil), "bob", nextPW); err != account.ErrDenied {
+		t.Fatalf("password sign-in succeeded while Passwords=false: %v", err)
+	}
 }
 
 func TestPasswordDenialsMatch(t *testing.T) {

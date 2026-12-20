@@ -115,9 +115,6 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 // address is required and unique. It returns the new account ID, or
 // ErrConflict when the username or email is taken.
 func (s *Service) CreateLocal(ctx context.Context, username, email, role, password string) (string, error) {
-	if !s.passwords {
-		return "", ErrDenied
-	}
 	username, email = normalize(username), normalize(email)
 	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
 		return "", ErrDenied
@@ -149,9 +146,6 @@ func (s *Service) CreateLocal(ctx context.Context, username, email, role, passwo
 // It ends every session and cancels outstanding links in the same update.
 // OIDC accounts never get a password.
 func (s *Service) SetPassword(ctx context.Context, id, password string) error {
-	if !s.passwords {
-		return ErrDenied
-	}
 	hash, err := s.hash(ctx, password)
 	if err != nil {
 		return err

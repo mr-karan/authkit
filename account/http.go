@@ -200,7 +200,7 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind PageKind, ti
 	}
 	if !s.allow(r, string(kind), 20) || (kind == PageLogin && !s.charge("name:"+digest(normalize(username)), 10)) {
 		if kind == PageLogin {
-			s.failed(r.Context(), Event{Method: "password", Reason: "limited"}, ErrDenied)
+			s.failed(r.Context(), Event{Method: "password", Reason: ReasonLimited}, ErrDenied)
 		}
 		p.Status, p.Message = http.StatusTooManyRequests, "Try again later"
 		s.page(w, r, p)

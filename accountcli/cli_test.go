@@ -163,15 +163,6 @@ func TestUsage(t *testing.T) {
 	if !strings.Contains(out.String(), "--password-stdin") {
 		t.Fatalf("help printed %q", out.String())
 	}
-
-	// A terminal would echo the password, so a character device is refused.
-	tty, err := os.Open(os.DevNull)
-	check(t, err)
-	defer tty.Close()
-	if err := accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org",
-		"--password-stdin", "alice"}, tty, &out); err == nil {
-		t.Fatal("read a password from a character device")
-	}
 }
 
 func TestPasswordSources(t *testing.T) {

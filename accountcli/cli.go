@@ -219,11 +219,12 @@ func password(file string, stdin io.Reader) (string, error) {
 	if file != "" {
 		f, err := os.Open(file)
 		if err != nil {
-			return "", fmt.Errorf("accountcli: open password file: %w", err)
+			// The path may be a password typed in the wrong place.
+			return "", errors.New("accountcli: cannot open password file")
 		}
 		defer f.Close()
 		src = f
-	} else if f, ok := stdin.(*os.File); ok {
+	} else if f, ok := stdin.(*os.File); ok && !devNull(f) {
 		if info, err := f.Stat(); err != nil || info.Mode()&os.ModeCharDevice != 0 {
 			return "", errors.New("accountcli: refusing to read a password from a terminal; pipe it in or use --password-file")
 		}
@@ -233,10 +234,20 @@ func password(file string, stdin io.Reader) (string, error) {
 	}
 	b, err := io.ReadAll(io.LimitReader(src, 4096))
 	if err != nil {
-		return "", errors.New("accountcli: read password")
+		return "", errors.New("accountcli: cannot read password")
 	}
 	line, _, _ := bytes.Cut(b, []byte("\n"))
-	return string(bytes.TrimSuffix(line, []byte("\r"))), nil
+	if line = bytes.TrimSuffix(line, []byte("\r")); len(line) == 0 {
+		return "", errors.New("accountcli: empty password")
+	}
+	return string(line), nil
+}
+
+// devNull reports whether f is the null device, which reads as empty.
+func devNull(f *os.File) bool {
+	info, err := f.Stat()
+	null, nullErr := os.Stat(os.DevNull)
+	return err == nil && nullErr == nil && os.SameFile(info, null)
 }
 
 func list(ctx context.Context, svc *account.Service, stdout io.Writer) error {

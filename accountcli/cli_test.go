@@ -196,3 +196,42 @@ func TestPasswordSources(t *testing.T) {
 		}
 	}
 }
+
+// A username that names no account may be a password typed in the wrong
+// place, so no subcommand prints it. A found account's name is printed.
+func TestUnknownUsernameNotPrinted(t *testing.T) {
+	ctx := t.Context()
+	s := service(t)
+	var out bytes.Buffer
+	run := func(args ...string) error {
+		out.Reset()
+		return accountcli.Run(ctx, s, args, strings.NewReader(rand.Text()+"\n"), &out)
+	}
+	check(t, run("add", "--role", "admin", "--email", "alice@example.org", "--password-stdin", "alice"))
+	secret := strings.ToLower(rand.Text())
+	for _, args := range [][]string{
+		{"passwd", "--password-stdin", secret},
+		{"role", secret, "admin"},
+		{"disable", secret},
+		{"enable", secret},
+		{"revoke", secret},
+		{"delete", secret},
+		{"add", "--role", "admin", "--email", "alice@example.org", "--password-stdin", secret},
+		{"add", "--role", "owner", "--email", "new@example.org", "--password-stdin", secret},
+		{"add", "--role", "admin", "--email", "alice@example.org", "--oidc-issuer", "https://idp.example", "--oidc-subject", "s-1", secret},
+	} {
+		err := run(args...)
+		if err == nil {
+			t.Fatalf("%s succeeded", args[0])
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(out.String(), secret) {
+			t.Fatalf("%s printed the argument", args[0])
+		}
+		if args[0] != "add" && !strings.Contains(err.Error(), "no such account") {
+			t.Fatalf("%s: %v", args[0], err)
+		}
+	}
+	if err := run("enable", "alice"); err == nil || !strings.Contains(err.Error(), `"alice"`) {
+		t.Fatalf("found account not named: %v", err)
+	}
+}

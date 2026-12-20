@@ -1268,3 +1268,128 @@ func TestUserInfoBestEffort(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileClaimConsistency(t *testing.T) {
+	t.Run("email_verified replaced by userinfo clears stale token claim", func(t *testing.T) {
+		for _, mode := range []login.UserInfoMode{login.WhenEmailOrVerificationMissing, login.UserInfoBestEffort} {
+			t.Run(modeName(mode), func(t *testing.T) {
+				i := logintest.New(t)
+				i.SetUserInfo(map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": false})
+				cfg := i.Config()
+				cfg.Providers[0].UserInfo = mode
+				cfg.Providers[0].TokenClaims = []string{"email_verified"}
+				c := newClient(t, cfg)
+				res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"sub": "u1", "email_verified": true}))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				id := res.Identity
+				if id.Email != "u1@example.org" {
+					t.Fatalf("Email=%q, want u1@example.org", id.Email)
+				}
+				if id.EmailVerified == nil || *id.EmailVerified {
+					t.Fatalf("EmailVerified=%v, want false", id.EmailVerified)
+				}
+				if id.Source("email_verified") != login.UserInfo {
+					t.Fatalf("Source(email_verified)=%v, want UserInfo", id.Source("email_verified"))
+				}
+				if got, ok := login.Claim[bool](id, "email_verified"); ok || got {
+					t.Fatalf("Claim[bool](email_verified)=(%v, %v), want (false, false)", got, ok)
+				}
+				if _, present := id.Claims["email_verified"]; present {
+					t.Fatalf("stale Claims[email_verified] present: %s", id.Claims["email_verified"])
+				}
+				if _, ok := id.VerifiedEmail(); ok {
+					t.Fatal("VerifiedEmail() succeeded, want unverified")
+				}
+			})
+		}
+	})
+
+	t.Run("best effort fallback keeps token email and clears email_verified", func(t *testing.T) {
+		i := logintest.New(t)
+		i.SetUserInfo(map[string]any{"sub": "u1", "email": "other@example.org", "email_verified": true})
+		cfg := i.Config()
+		cfg.Providers[0].UserInfo = login.UserInfoBestEffort
+		cfg.Providers[0].TokenClaims = []string{"email", "email_verified"}
+		c := newClient(t, cfg)
+		res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"sub": "u1", "email": "u1@example.org"}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		id := res.Identity
+		if id.Email != "u1@example.org" || id.Source("email") != login.IDToken {
+			t.Fatalf("email=(%q src=%v), want (u1@example.org IDToken)", id.Email, id.Source("email"))
+		}
+		if got, ok := id.ClaimString("email"); !ok || got != "u1@example.org" {
+			t.Fatalf("ClaimString(email)=(%q, %v), want (u1@example.org, true)", got, ok)
+		}
+		if id.EmailVerified != nil || id.Source("email_verified") != login.Missing {
+			t.Fatalf("EmailVerified=%v src=%v, want nil/Missing", id.EmailVerified, id.Source("email_verified"))
+		}
+		if _, present := id.Claims["email_verified"]; present {
+			t.Fatalf("Claims[email_verified] present: %s", id.Claims["email_verified"])
+		}
+	})
+
+	t.Run("userinfo name exposed via ClaimString when requested", func(t *testing.T) {
+		for _, mode := range []login.UserInfoMode{login.WhenEmailMissing, login.UserInfoBestEffort} {
+			t.Run(modeName(mode), func(t *testing.T) {
+				i := logintest.New(t)
+				i.SetUserInfo(map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": true, "name": "Ada"})
+				cfg := i.Config()
+				cfg.Providers[0].UserInfo = mode
+				cfg.Providers[0].UserInfoClaims = []string{"name"}
+				c := newClient(t, cfg)
+				res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"sub": "u1"}))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				id := res.Identity
+				if id.Name != "Ada" || id.Source("name") != login.UserInfo {
+					t.Fatalf("name=(%q src=%v), want (Ada UserInfo)", id.Name, id.Source("name"))
+				}
+				if got, ok := id.ClaimString("name"); !ok || got != "Ada" {
+					t.Fatalf("ClaimString(name)=(%q, %v), want (Ada, true)", got, ok)
+				}
+			})
+		}
+	})
+
+	t.Run("token name not overwritten by userinfo claim", func(t *testing.T) {
+		for _, mode := range []login.UserInfoMode{login.WhenEmailMissing, login.UserInfoBestEffort} {
+			t.Run(modeName(mode), func(t *testing.T) {
+				i := logintest.New(t)
+				i.SetUserInfo(map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": true, "name": "Ada"})
+				cfg := i.Config()
+				cfg.Providers[0].UserInfo = mode
+				cfg.Providers[0].UserInfoClaims = []string{"name"}
+				c := newClient(t, cfg)
+				res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"sub": "u1", "name": "TokenAda"}))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				id := res.Identity
+				if id.Name != "TokenAda" || id.Source("name") != login.IDToken {
+					t.Fatalf("name=(%q src=%v), want (TokenAda IDToken)", id.Name, id.Source("name"))
+				}
+				if got, ok := id.ClaimString("name"); ok || got != "" {
+					t.Fatalf("ClaimString(name)=(%q, %v), want (\"\", false)", got, ok)
+				}
+			})
+		}
+	})
+}
+
+func modeName(m login.UserInfoMode) string {
+	switch m {
+	case login.WhenEmailMissing:
+		return "WhenEmailMissing"
+	case login.WhenEmailOrVerificationMissing:
+		return "WhenEmailOrVerificationMissing"
+	case login.UserInfoBestEffort:
+		return "UserInfoBestEffort"
+	default:
+		return "other"
+	}
+}

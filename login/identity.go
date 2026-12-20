@@ -391,6 +391,11 @@ func (p *provider) identity(ctx context.Context, s *discoveredState, sub string,
 			}
 		}
 	}
+	for _, name := range []string{"email", "email_verified", "name", "picture"} {
+		if id.sources[name] != IDToken {
+			delete(id.Claims, name)
+		}
+	}
 	if needClaims {
 		uiOverage, uiUnnamed, uiMalformed := externalizedClaims(fields, p.UserInfoClaims)
 		if uiMalformed {
@@ -400,12 +405,12 @@ func (p *provider) identity(ctx context.Context, s *discoveredState, sub string,
 			return Identity{}, p.overageFailure("userinfo", "")
 		}
 		for _, name := range uiOverage {
-			if id.sources[name] == Missing {
+			if id.sources[name] != IDToken {
 				return Identity{}, p.overageFailure("userinfo", name)
 			}
 		}
 		for _, name := range p.UserInfoClaims {
-			if id.sources[name] != Missing {
+			if id.sources[name] == IDToken {
 				continue
 			}
 			if raw := fields[name]; raw != nil && string(raw) != "null" {

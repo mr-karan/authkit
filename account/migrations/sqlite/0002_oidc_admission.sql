@@ -13,6 +13,10 @@
 -- make the step fail. Drop all of them before the step and recreate them
 -- after it.
 --
+-- Run this step inside one transaction, with any drops and recreates around
+-- it. Outside a transaction, a failure part way would leave a half-built
+-- table.
+--
 -- On a fresh install authkit_users is empty, so the rebuild cannot touch an
 -- application row, and the step runs like any other, even with foreign keys
 -- on. When authkit_users already has rows, apply it like this:
@@ -20,10 +24,11 @@
 --   1. On one connection, outside any transaction, run PRAGMA foreign_keys=OFF.
 --      With foreign keys on, dropping the old table would cascade into
 --      application tables. This step refuses to run in that case.
---   2. Drop application views, triggers and indexes that name authkit_users.
---   3. BEGIN, apply this step, and run PRAGMA foreign_key_check. It must
---      return no rows. Then COMMIT.
---   4. Recreate them, then PRAGMA foreign_keys=ON.
+--   2. BEGIN. In that one transaction, drop application views, triggers and
+--      indexes that name authkit_users, apply this step, and run PRAGMA
+--      foreign_key_check, which must return no rows. Then recreate those
+--      objects, record the step and COMMIT.
+--   3. Run PRAGMA foreign_keys=ON.
 DROP TABLE IF EXISTS temp.authkit_migration_guard;
 CREATE TEMP TABLE authkit_migration_guard (
     applied INTEGER

@@ -13,7 +13,7 @@
 
 ## Apply migrations
 
-`account.SQLiteMigrations` and `account.PostgresMigrations` list the schema steps for each engine. Apply each step once, in order, in its own transaction, and record the count. An upgrade applies the steps past that count. Released steps never change. Each file in [account/migrations](../../account/migrations) explains its step in its header.
+`account.SQLiteMigrations` and `account.PostgresMigrations` list the schema steps for each engine. Apply each step once, in order, inside one transaction that also records the count. An upgrade applies the steps past that count. Released steps never change. Each file in [account/migrations](../../account/migrations) explains its step in its header.
 
 Step 2 makes email optional for OIDC accounts and adds the groups snapshot. It keeps accounts, passwords, links, sessions and application rows that reference `authkit_users(id)`.
 
@@ -21,6 +21,8 @@ Step 2 makes email optional for OIDC accounts and adds the groups snapshot. It k
 - **SQLite** cannot drop `NOT NULL` in place, so the step rebuilds `authkit_users` with [SQLite's procedure for other table changes](https://www.sqlite.org/lang_altertable.html#otheralter). On a fresh install `authkit_users` is empty, so the rebuild cannot reach your rows, and the step applies like any other, even with foreign keys on. When `authkit_users` already has rows and foreign keys are on, dropping the old table would cascade into your tables or null their references, so the step refuses to run and fails with `turn PRAGMA foreign_keys off before this step`. In that case, apply it on one dedicated connection:
 
 ```go
+// dropObjects, createObjects and recordStep are your own SQL. The first two
+// drop and recreate your views, triggers and indexes that name authkit_users.
 conn, err := db.Conn(ctx)
 if err != nil {
     return err
@@ -31,13 +33,20 @@ if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
     return err
 }
 defer conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON")
-// Drop your views, triggers and indexes that name authkit_users here.
 tx, err := conn.BeginTx(ctx, nil)
 if err != nil {
     return err
 }
 defer tx.Rollback()
-if _, err := tx.ExecContext(ctx, account.SQLiteMigrations[1]); err != nil {
+run := func(queries ...string) error {
+    for _, q := range queries {
+        if _, err := tx.ExecContext(ctx, q); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+if err := run(dropObjects, account.SQLiteMigrations[1]); err != nil {
     return err
 }
 var broken int
@@ -45,13 +54,15 @@ err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").S
 if err != nil || broken != 0 {
     return fmt.Errorf("foreign key check: %d rows, %v", broken, err)
 }
-if err := tx.Commit(); err != nil {
+if err := run(createObjects, recordStep); err != nil {
     return err
 }
-// Recreate them, and record the step.
+return tx.Commit()
 ```
 
-Views, and triggers on other tables, that name `authkit_users` make the step fail, because SQLite refuses to rename a table under them. Triggers and indexes on `authkit_users` itself would go with the old table, so the step refuses them with `drop triggers and indexes on authkit_users before this step`. Either way, the step changes nothing. Drop those objects before the step and recreate them after it, on a fresh install too. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
+Everything between `BEGIN` and `COMMIT` is one transaction, so a failure anywhere leaves the database as it was. Never run step 2 outside a transaction: SQLite would commit each statement on its own, and a failure part way would leave a half-built table.
+
+Views, and triggers on other tables, that name `authkit_users` make the step fail, because SQLite refuses to rename a table under them. Triggers and indexes on `authkit_users` itself would go with the old table, so the step refuses them with `drop triggers and indexes on authkit_users before this step`. Either way, the step changes nothing. Drop those objects before the step and recreate them after it, in the same transaction, on a fresh install too. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
 
 The SQLite rebuild keeps only the columns authkit defines. Before it changes anything, the step also refuses a second run (`step 2 already applied`) and a table to which your app added columns (`authkit_users has columns this step would drop`). Keep application data in your own tables, keyed by `authkit_users(id)`.
 

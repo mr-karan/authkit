@@ -56,6 +56,7 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 // SignInOIDC is a loginhttp.SignIn hook for verified callbacks. Accounts
 // must have been provisioned for this exact issuer and subject. It stores no
 // groups and clears any snapshot an earlier AdmitOIDC sign-in stored.
+// Authkit refusals return *RefusedError, which matches errors.Is(err, ErrDenied).
 func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
 	ctx := r.Context()
 	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
@@ -95,6 +96,9 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 
 // SignInPassword verifies credentials and rotates the current session.
 // Custom handlers must enforce rate limits and same-origin requests.
+// Denied sign-ins return *RefusedError with ReasonCredentials (matching
+// errors.Is(err, ErrDenied)), while EventLoginFailed records the specific
+// refusal reason.
 func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, username, password string) error {
 	c, err := s.verify(r.Context(), username, password)
 	e := Event{Method: "password", Reason: ReasonCredentials, UserID: c.id}
@@ -107,7 +111,7 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	if err != nil {
 		s.failed(r.Context(), e, err)
 		if errors.Is(err, ErrDenied) {
-			return refused(e.Reason)
+			return refused(ReasonCredentials)
 		}
 	}
 	return err

@@ -27,8 +27,8 @@ const issuer = "https://idp.example"
 func expectRefused(t *testing.T, err error, want account.Reason) {
 	t.Helper()
 	var re *account.RefusedError
-	if !errors.Is(err, account.ErrDenied) || !errors.As(err, &re) || re.Reason != want {
-		t.Fatalf("got %v, want RefusedError{Reason: %q}", err, want)
+	if !errors.Is(err, account.ErrDenied) || !errors.As(err, &re) || re.Reason != want || re.Error() != account.ErrDenied.Error() {
+		t.Fatalf("got %v, want RefusedError{Reason: %q} with generic Error()", err, want)
 	}
 }
 

@@ -43,7 +43,9 @@ type Admit func(context.Context, login.Identity) (Admission, error)
 // verified identity, then creates or updates the account bound to the exact
 // issuer and subject and starts a session. The application owns the policy,
 // including the role. Authkit stores the result. A disabled account is
-// refused whatever admit returns.
+// refused whatever admit returns. Authkit refusals return *RefusedError
+// (matching errors.Is(err, ErrDenied)); errors returned by admit pass through
+// unchanged.
 func (s *Service) AdmitOIDC(admit Admit) loginhttp.SignIn {
 	if admit == nil {
 		panic("account: nil Admit")

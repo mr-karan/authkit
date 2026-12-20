@@ -20,9 +20,10 @@ const (
 )
 
 // NormalizeEmail trims surrounding whitespace, lowercases s, and reports
-// whether the result is a bare ASCII email address accepted by CreateLocal,
-// ProvisionOIDC, Invite, and AdmitOIDC (at most 254 bytes, one "@", no display
-// name, printable ASCII 33..126 only).
+// whether the normalized result is a bare ASCII email address accepted by
+// CreateLocal, ProvisionOIDC, Invite, and AdmitOIDC (at most 254 bytes, one
+// "@", no display name, printable ASCII 33..126 only). Because trimming and
+// lowercasing run first, only the returned value is guaranteed to be ASCII.
 func NormalizeEmail(s string) (string, bool) {
 	n := normalize(s)
 	a, err := mail.ParseAddress(n)
@@ -35,9 +36,10 @@ func NormalizeEmail(s string) (string, bool) {
 }
 
 // NormalizeUsername trims surrounding whitespace, lowercases s, and reports
-// whether the result is a username accepted by CreateLocal, ProvisionOIDC,
-// Invite, and AdmitOIDC (1 to MaxUsernameLength ASCII characters matching
-// ^[a-z0-9][a-z0-9_.-]{0,62}$).
+// whether the normalized result is a username accepted by CreateLocal,
+// ProvisionOIDC, Invite, and AdmitOIDC (1 to MaxUsernameLength ASCII
+// characters matching ^[a-z0-9][a-z0-9_.-]{0,62}$). Because trimming and
+// lowercasing run first, only the returned value is guaranteed to be ASCII.
 func NormalizeUsername(s string) (string, bool) {
 	n := normalize(s)
 	if !label.MatchString(n) {

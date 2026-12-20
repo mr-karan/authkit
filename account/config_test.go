@@ -385,8 +385,16 @@ func TestRefusedErrorChangedAndUnknownRole(t *testing.T) {
 	roles := map[string][]string{"member": {"view"}}
 	id := login.Identity{Issuer: "https://idp.example", Subject: "s-1"}
 
+	var events []Event
 	st := &roleRaceStore{stubStore: newStub()}
-	s, err := New(Config{Store: st, Origin: origin, CookieName: "test", Passwords: true, Roles: roles})
+	s, err := New(Config{
+		Store:      st,
+		Origin:     origin,
+		CookieName: "test",
+		Passwords:  true,
+		Roles:      roles,
+		OnEvent:    func(_ context.Context, e Event) { events = append(events, e) },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,11 +406,12 @@ func TestRefusedErrorChangedAndUnknownRole(t *testing.T) {
 	}
 	err = s.SignInOIDC(httptest.NewRecorder(), httptest.NewRequest("GET", origin+"/", nil), id)
 	var re *RefusedError
-	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonChanged {
-		t.Fatalf("SignInOIDC race got %v, want RefusedError{Reason: %q}", err, ReasonChanged)
+	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonChanged || re.Error() != ErrDenied.Error() {
+		t.Fatalf("SignInOIDC race got %v, want RefusedError{Reason: %q} with generic Error()", err, ReasonChanged)
 	}
 
-	// Unknown role via SignInPassword.
+	// Unknown role via SignInPassword collapses the returned error to
+	// ReasonCredentials with generic text while OnEvent keeps ReasonUnknownRole.
 	uid, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", "long-enough-password-1")
 	if err != nil {
 		t.Fatal(err)
@@ -410,9 +419,17 @@ func TestRefusedErrorChangedAndUnknownRole(t *testing.T) {
 	if _, err := st.SetRole(ctx, uid, "retired"); err != nil {
 		t.Fatal(err)
 	}
+	events = nil
 	err = s.SignInPassword(httptest.NewRecorder(), httptest.NewRequest("GET", origin+"/", nil), "alice", "long-enough-password-1")
 	re = nil
-	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonUnknownRole {
-		t.Fatalf("SignInPassword unknown role got %v, want RefusedError{Reason: %q}", err, ReasonUnknownRole)
+	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonCredentials || re.Error() != ErrDenied.Error() {
+		t.Fatalf("SignInPassword unknown role got %v, want RefusedError{Reason: %q} with generic Error()", err, ReasonCredentials)
+	}
+	if len(events) != 1 || events[0].Kind != EventLoginFailed || events[0].Reason != ReasonUnknownRole {
+		t.Fatalf("SignInPassword unknown role events = %+v, want single %s/%s", events, EventLoginFailed, ReasonUnknownRole)
+	}
+	var nilErr *RefusedError
+	if nilErr.Error() != ErrDenied.Error() || !errors.Is(nilErr, ErrDenied) {
+		t.Fatalf("nil RefusedError got Error()=%q Is(ErrDenied)=%v", nilErr.Error(), errors.Is(nilErr, ErrDenied))
 	}
 }

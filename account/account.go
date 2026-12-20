@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -37,18 +38,18 @@ var (
 )
 
 // RefusedError reports a refused sign-in with the same stable Reason recorded
-// on EventLoginFailed. It matches errors.Is(err, ErrDenied) and carries no
-// account, credential, or provider data.
+// on EventLoginFailed for server-side handling (for example, choosing an OIDC
+// error message). It matches errors.Is(err, ErrDenied) and Error always
+// returns ErrDenied.Error() so callers that format err do not expose Reason.
+// Treat Reason as server-side data; do not return it verbatim on
+// unauthenticated password login responses. SignInPassword collapses all
+// denied sign-ins to ReasonCredentials on the returned error while recording
+// the specific Reason on EventLoginFailed.
 type RefusedError struct {
 	Reason Reason
 }
 
-func (e *RefusedError) Error() string {
-	if e == nil || e.Reason == "" {
-		return ErrDenied.Error()
-	}
-	return ErrDenied.Error() + ": " + string(e.Reason)
-}
+func (e *RefusedError) Error() string { return ErrDenied.Error() }
 
 func (e *RefusedError) Unwrap() error { return ErrDenied }
 
@@ -206,7 +207,7 @@ type Service struct {
 // loopback matches the hosts login permits under AllowLoopbackHTTP.
 var loopback = []string{"127.0.0.1", "localhost", "::1"}
 
-var label = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+var label = regexp.MustCompile(fmt.Sprintf(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,%d}$`, MaxUsernameLength-1))
 
 func normalize(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 

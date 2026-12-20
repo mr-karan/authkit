@@ -147,16 +147,38 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
+	if len(postgres.AccountMigrations) != 2 {
+		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(postgres.AccountMigrations))
+	}
 	ctx := t.Context()
 	if _, err := postgres.AccountsReady(ctx, nil); err == nil {
 		t.Fatal("accepted nil db")
 	}
 	db, _ := openIsolatedSchema(t)
+	db.SetMaxOpenConns(1)
 	ready, err := postgres.AccountsReady(ctx, db)
 	check(t, err)
 	if ready {
 		t.Fatal("empty schema reported ready")
 	}
+	_, err = db.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT); CREATE TEMP TABLE authkit_sessions (digest TEXT)`)
+	check(t, err)
+	ready, err = postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("temp tables reported ready")
+	}
+	_, err = db.Exec(`DROP TABLE pg_temp.authkit_users, pg_temp.authkit_sessions`)
+	check(t, err)
+	_, err = db.Exec(`CREATE VIEW authkit_users AS SELECT ''::text AS id, ''::text AS oidc_groups; CREATE VIEW authkit_sessions AS SELECT ''::text AS digest`)
+	check(t, err)
+	ready, err = postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("views reported ready")
+	}
+	_, err = db.Exec(`DROP VIEW authkit_users, authkit_sessions`)
+	check(t, err)
 	_, err = db.Exec(postgres.AccountMigrations[0])
 	check(t, err)
 	ready, err = postgres.AccountsReady(ctx, db)

@@ -379,23 +379,40 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
+	if len(sqlite.AccountMigrations) != 2 {
+		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(sqlite.AccountMigrations))
+	}
 	ctx := t.Context()
 	if _, err := sqlite.AccountsReady(ctx, nil); err == nil {
 		t.Fatal("accepted nil db")
 	}
 	db := sqliteDB(t, false)
+	db.SetMaxOpenConns(1)
 	ready, err := sqlite.AccountsReady(ctx, db)
 	check(t, err)
 	if ready {
 		t.Fatal("empty db reported ready")
 	}
-	_, err = db.Exec(sqlite.AccountMigrations[0])
+	_, err = db.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT); CREATE TEMP TABLE authkit_sessions (digest TEXT)`)
 	check(t, err)
 	ready, err = sqlite.AccountsReady(ctx, db)
 	check(t, err)
 	if ready {
-		t.Fatal("step 1 only reported ready")
+		t.Fatal("temp tables reported ready")
 	}
+	_, err = db.Exec(`DROP TABLE temp.authkit_users; DROP TABLE temp.authkit_sessions`)
+	check(t, err)
+	_, err = db.Exec(sqlite.AccountMigrations[0])
+	check(t, err)
+	_, err = db.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT)`)
+	check(t, err)
+	ready, err = sqlite.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("step 1 with temp oidc_groups reported ready")
+	}
+	_, err = db.Exec(`DROP TABLE temp.authkit_users`)
+	check(t, err)
 	_, err = db.Exec(sqlite.AccountMigrations[1])
 	check(t, err)
 	ready, err = sqlite.AccountsReady(ctx, db)

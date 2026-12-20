@@ -30,8 +30,9 @@ func init() {
 	AttemptMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "attempt")
 }
 
-// AccountsReady reports whether AccountMigrations have been applied to db
-// (authkit_users, authkit_sessions, and step 2's oidc_groups column exist).
+// AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
+// have been applied to db's main schema (authkit_users, authkit_sessions, and
+// step 2's oidc_groups column exist).
 func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	if db == nil {
 		return false, errors.New("sqlite: nil database")
@@ -46,7 +47,7 @@ func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	}
 	var col int
 	if err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM pragma_table_info('authkit_users') WHERE name='oidc_groups'`).Scan(&col); err != nil {
+		`SELECT COUNT(*) FROM pragma_table_info('authkit_users', 'main') WHERE name='oidc_groups'`).Scan(&col); err != nil {
 		return false, err
 	}
 	return col == 1, nil

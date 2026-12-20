@@ -1012,6 +1012,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 	cases := []struct {
 		name           string
 		idClaims       map[string]any
+		allowStrFlag   bool
 		userInfoClaims []string
 		uiStatus       int
 		uiBody         map[string]any
@@ -1024,6 +1025,8 @@ func TestUserInfoBestEffort(t *testing.T) {
 		wantVerified   bool
 		wantFlagNil    bool
 		wantFlagSrc    login.Source
+		wantName       string
+		wantPicture    string
 		wantGroups     []string
 	}{
 		{
@@ -1157,6 +1160,37 @@ func TestUserInfoBestEffort(t *testing.T) {
 			wantKind:   login.Denied,
 			wantReason: "invalid_response",
 		},
+		{
+			name:         "string email_verified accepted when enabled",
+			idClaims:     map[string]any{"sub": "u1"},
+			allowStrFlag: true,
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": "true"},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantVerified: true,
+			wantFlagSrc:  login.UserInfo,
+		},
+		{
+			name:         "name and picture filled when email absent in userinfo",
+			idClaims:     map[string]any{"sub": "u1"},
+			uiBody:       map[string]any{"sub": "u1", "name": "Ada", "picture": "https://cdn.example/ada.png"},
+			wantCalls:    1,
+			wantEmailSrc: login.Missing,
+			wantFlagNil:  true,
+			wantName:     "Ada",
+			wantPicture:  "https://cdn.example/ada.png",
+		},
+		{
+			name:         "whitespace token email filled verified from userinfo",
+			idClaims:     map[string]any{"sub": "u1", "email": "   "},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": true},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantVerified: true,
+			wantFlagSrc:  login.UserInfo,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1167,6 +1201,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 			}
 			cfg := i.Config()
 			cfg.Providers[0].UserInfo = login.UserInfoBestEffort
+			cfg.Providers[0].AllowStringEmailVerified = tc.allowStrFlag
 			cfg.Providers[0].UserInfoClaims = tc.userInfoClaims
 			base := cfg.Transport
 			var calls atomic.Int32
@@ -1217,6 +1252,12 @@ func TestUserInfoBestEffort(t *testing.T) {
 			}
 			if id.Source("email_verified") != tc.wantFlagSrc {
 				t.Fatalf("Source(email_verified)=%v, want %v", id.Source("email_verified"), tc.wantFlagSrc)
+			}
+			if tc.wantName != "" && id.Name != tc.wantName {
+				t.Fatalf("Name=%q, want %q", id.Name, tc.wantName)
+			}
+			if tc.wantPicture != "" && id.Picture != tc.wantPicture {
+				t.Fatalf("Picture=%q, want %q", id.Picture, tc.wantPicture)
 			}
 			if tc.wantGroups != nil {
 				gotGroups, ok := id.ClaimStrings("groups")

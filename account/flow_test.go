@@ -71,7 +71,20 @@ func check(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// database opens an isolated database with every migration applied.
 func database(t *testing.T, postgres bool) *sql.DB {
+	t.Helper()
+	db := open(t, postgres)
+	for _, step := range Migrations {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	return db
+}
+
+// open returns an isolated, empty database.
+func open(t *testing.T, postgres bool) *sql.DB {
 	t.Helper()
 	var db *sql.DB
 	if postgres {
@@ -97,8 +110,6 @@ func database(t *testing.T, postgres bool) *sql.DB {
 		check(t, err)
 	}
 	t.Cleanup(func() { db.Close() })
-	_, err := db.Exec(Schema)
-	check(t, err)
 	return db
 }
 

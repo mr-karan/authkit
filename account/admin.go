@@ -72,6 +72,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if err != nil || tx.Commit() != nil {
 		return ErrUnavailable
 	}
-	s.emit(ctx, Event{Kind: "deleted", UserID: id, Username: username})
+	s.emit(ctx, Event{Kind: EventDeleted, UserID: id, Username: username})
 	return nil
 }

@@ -60,7 +60,7 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
 	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
 	if id.Issuer == "" || id.Subject == "" {
-		e.Reason = "not_provisioned"
+		e.Reason = ReasonNotProvisioned
 		s.failed(r.Context(), e, ErrDenied)
 		return ErrDenied
 	}
@@ -70,14 +70,14 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
         WHERE issuer=$1 AND subject=$2 RETURNING id,revision,username,disabled`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &disabled)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		e.Reason, err = "not_provisioned", ErrDenied
+		e.Reason, err = ReasonNotProvisioned, ErrDenied
 	case err != nil:
 		err = ErrUnavailable
 	case disabled:
-		e.UserID, e.Reason, err = c.id, "disabled", ErrDenied
+		e.UserID, e.Reason, err = c.id, ReasonDisabled, ErrDenied
 	default:
-		e.UserID, e.Reason = c.id, "disabled"
-		err = s.start(w, r, c, e)
+		e.UserID = c.id
+		err = s.start(w, r, c, &e)
 	}
 	if err != nil {
 		s.failed(r.Context(), e, err)
@@ -89,12 +89,12 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 // Custom handlers must enforce rate limits and same-origin requests.
 func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, username, password string) error {
 	c, err := s.verify(r.Context(), username, password)
-	e := Event{Method: "password", Reason: "credentials", UserID: c.id}
+	e := Event{Method: "password", Reason: ReasonCredentials, UserID: c.id}
 	if c.id != "" {
 		e.Username = normalize(username)
 	}
 	if err == nil {
-		err = s.start(w, r, c, e)
+		err = s.start(w, r, c, &e)
 	}
 	if err != nil {
 		s.failed(r.Context(), e, err)
@@ -102,9 +102,10 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	return err
 }
 
-// start rotates the browser's session and reports the login. The reason
-// in e applies if the account changed since it was read.
-func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e Event) error {
+// start rotates the browser's session and reports the login. When the
+// account changed since c was read, it sets the reason for the caller's
+// login_failed event.
+func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e *Event) error {
 	ctx := r.Context()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -118,12 +119,14 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e 
             (SELECT username FROM authkit_users WHERE id=user_id)`,
 		digest(raw), s.now().Add(s.lifetime).Unix(), c.id, c.revision).Scan(&e.Role, &e.Username)
 	if errors.Is(err, sql.ErrNoRows) {
+		e.Reason = ReasonChanged
 		return ErrDenied
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
 	if s.roles[e.Role] == nil {
+		e.Reason = ReasonUnknownRole
 		return ErrDenied
 	}
 	if old := s.cookieValue(r); old != "" {
@@ -135,15 +138,16 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e 
 		return ErrUnavailable
 	}
 	s.setCookie(w, raw)
-	e.Kind, e.Reason, e.UserID = "login", "", c.id
-	s.emit(ctx, e)
+	login := *e
+	login.Kind, login.Reason, login.UserID = EventLogin, "", c.id
+	s.emit(ctx, login)
 	return nil
 }
 
 // Logout invalidates the presented session. Call only after CSRF checks.
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	if raw := s.cookieValue(r); raw != "" {
-		e := Event{Kind: "logout"}
+		e := Event{Kind: EventLogout}
 		err := s.db.QueryRowContext(r.Context(), `DELETE FROM authkit_sessions WHERE digest=$1
             RETURNING user_id,(SELECT username FROM authkit_users WHERE id=user_id)`, digest(raw)).Scan(&e.UserID, &e.Username)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -202,7 +206,7 @@ func (s *Service) require(action string, next http.Handler) http.Handler {
 	return s.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := s.Authenticate(r)
 		if err != nil || (action != "" && !u.Can(action)) {
-			p := Page{Kind: "error", Title: "Sign in"}
+			p := Page{Kind: PageError, Title: "Sign in"}
 			switch p.Status, p.Message = refusal(err); {
 			case err == nil:
 				p.Title, p.Status, p.Message = "Forbidden", http.StatusForbidden, "Forbidden"

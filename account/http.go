@@ -14,10 +14,8 @@ import (
 // and should show Message. Only Next comes from the request, and it has
 // passed login.ReturnPath.
 type Page struct {
-	// Kind names the page: login, logout, forgot, invite, reset, change,
-	// send (the InviteHandler form) or error (a request refused by Require
-	// or RequireLogin). Render a generic page for any other value.
-	Kind string
+	// Kind names the page. See the PageKind constants.
+	Kind PageKind
 	// Title is a short heading, such as "Sign in".
 	Title string
 	// Status is the HTTP status to write: 200 for a form, 201 or 202 after
@@ -57,7 +55,7 @@ func refusal(err error) (int, string) {
 // page fills the fields every page shares and hands it to the renderer.
 func (s *Service) page(w http.ResponseWriter, r *http.Request, p Page) {
 	p.Nonce, p.Passwords, p.Recovery = token(), s.passwords, s.mailer != nil
-	p.Link = p.Status == http.StatusOK && (p.Kind == "invite" || p.Kind == "reset")
+	p.Link = p.Status == http.StatusOK && (p.Kind == PageInvite || p.Kind == PageReset)
 	if p.Next == "" {
 		p.Next = s.fallback
 	}
@@ -100,15 +98,15 @@ func (s *Service) Protect(next http.Handler) http.Handler {
 // served even without Passwords, so one page can offer every sign-in method.
 func (s *Service) Routes() http.Handler {
 	mux := http.NewServeMux()
-	forms := map[string]string{"logout": "Sign out"}
+	forms := map[PageKind]string{PageLogout: "Sign out"}
 	if s.passwords || s.custom {
-		forms["login"] = "Sign in"
+		forms[PageLogin] = "Sign in"
 	}
 	if s.passwords {
-		forms["change"] = "Change password"
+		forms[PageChange] = "Change password"
 	}
 	if s.mailer != nil {
-		forms["forgot"], forms["invite"], forms["reset"] = "Forgot password", "Accept invitation", "Reset password"
+		forms[PageForgot], forms[PageInvite], forms[PageReset] = "Forgot password", "Accept invitation", "Reset password"
 	}
 	for kind, title := range forms {
 		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,13 +117,13 @@ func (s *Service) Routes() http.Handler {
 					next = login.ReturnPath(s.prefix, s.fallback, q.Get("next"))
 				}
 				s.page(w, r, Page{Kind: kind, Title: title, Status: http.StatusOK, Next: next})
-			case r.Method == "POST" && kind == "logout":
+			case r.Method == "POST" && kind == PageLogout:
 				if err := s.Logout(w, r); err != nil {
 					s.refuse(w, r, Page{Kind: kind, Title: title}, err)
 					return
 				}
 				http.Redirect(w, r, s.afterLogout, http.StatusSeeOther)
-			case r.Method == "POST" && (kind != "login" || s.passwords):
+			case r.Method == "POST" && (kind != PageLogin || s.passwords):
 				s.post(w, r, kind, title, "")
 			case r.Method == "POST":
 				http.NotFound(w, r)
@@ -134,10 +132,10 @@ func (s *Service) Routes() http.Handler {
 				http.Error(w, "Method not allowed", 405)
 			}
 		}))
-		if kind == "change" {
+		if kind == PageChange {
 			h = s.RequireLogin(h)
 		}
-		mux.Handle("/auth/"+kind, h)
+		mux.Handle("/auth/"+string(kind), h)
 	}
 	return s.Protect(mux)
 }
@@ -153,9 +151,9 @@ func (s *Service) InviteHandler(role string) http.Handler {
 		title := "Invite a " + role
 		switch r.Method {
 		case "GET", "HEAD":
-			s.page(w, r, Page{Kind: "send", Title: title, Status: http.StatusOK})
+			s.page(w, r, Page{Kind: PageSend, Title: title, Status: http.StatusOK})
 		case "POST":
-			s.post(w, r, "send", title, role)
+			s.post(w, r, PageSend, title, role)
 		default:
 			w.Header().Set("Allow", "GET, HEAD, POST")
 			http.Error(w, "Method not allowed", 405)
@@ -180,7 +178,7 @@ func form(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
 	return r.PostForm, true
 }
 
-func (s *Service) post(w http.ResponseWriter, r *http.Request, kind, title, role string) {
+func (s *Service) post(w http.ResponseWriter, r *http.Request, kind PageKind, title, role string) {
 	p := Page{Kind: kind, Title: title}
 	f, ok := form(w, r)
 	if !ok {
@@ -188,8 +186,8 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind, title, role
 		s.page(w, r, p)
 		return
 	}
-	if kind == "forgot" {
-		if s.allow(r, kind, 10) {
+	if kind == PageForgot {
+		if s.allow(r, string(kind), 10) {
 			s.RequestReset(f.Get("email"))
 		}
 		p.Status, p.Message = http.StatusAccepted, "If an account is eligible, a reset link will be sent."
@@ -197,11 +195,11 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind, title, role
 		return
 	}
 	username := f.Get("username")
-	if kind == "login" {
+	if kind == PageLogin {
 		p.Next = login.ReturnPath(s.prefix, s.fallback, f.Get("next"))
 	}
-	if !s.allow(r, kind, 20) || (kind == "login" && !s.charge("name:"+digest(normalize(username)), 10)) {
-		if kind == "login" {
+	if !s.allow(r, string(kind), 20) || (kind == PageLogin && !s.charge("name:"+digest(normalize(username)), 10)) {
+		if kind == PageLogin {
 			s.failed(r.Context(), Event{Method: "password", Reason: "limited"}, ErrDenied)
 		}
 		p.Status, p.Message = http.StatusTooManyRequests, "Try again later"
@@ -211,20 +209,20 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind, title, role
 	var err error
 	destination := "/auth/login"
 	switch kind {
-	case "login":
+	case PageLogin:
 		err = s.SignInPassword(w, r, username, f.Get("password"))
 		destination = p.Next
-	case "invite":
+	case PageInvite:
 		err = s.AcceptInvite(r.Context(), f.Get("token"), f.Get("password"))
-	case "reset":
+	case PageReset:
 		err = s.ResetPassword(r.Context(), f.Get("token"), f.Get("password"))
-	case "change":
+	case PageChange:
 		user, _ := Current(r)
 		err = s.ChangePassword(r.Context(), user, f.Get("old"), f.Get("password"))
 		if err == nil {
 			s.setCookie(w, "")
 		}
-	case "send":
+	case PageSend:
 		err = s.Invite(r.Context(), username, f.Get("email"), role)
 		if err == nil {
 			p.Status, p.Message = http.StatusCreated, "Invitation sent."

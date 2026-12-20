@@ -102,7 +102,7 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 			s.origin + "/auth/invite#" + raw + "\n\nIf you did not expect this invitation, ignore it."}); err != nil {
 		return err
 	}
-	s.emit(ctx, Event{Kind: "invited", Reason: "invite", UserID: id, Username: username, Role: role})
+	s.emit(ctx, Event{Kind: EventInvited, Reason: ReasonInvite, UserID: id, Username: username, Role: role})
 	return nil
 }
 

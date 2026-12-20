@@ -282,7 +282,7 @@ func (s *Service) ProvisionOIDC(ctx context.Context, username, email, role strin
 	if err != nil {
 		return err
 	}
-	s.emit(ctx, Event{Kind: "created", Method: "oidc", Reason: "provisioned", UserID: uid, Username: username,
+	s.emit(ctx, Event{Kind: EventCreated, Method: "oidc", Reason: ReasonProvisioned, UserID: uid, Username: username,
 		Issuer: id.Issuer, Subject: id.Subject, Role: role})
 	return nil
 }
@@ -305,19 +305,19 @@ func (s *Service) SetRole(ctx context.Context, id, role string) error {
 	if s.roles[role] == nil {
 		return ErrDenied
 	}
-	return s.change(ctx, Event{Kind: "role_changed", Reason: "admin", UserID: id, Role: role},
+	return s.change(ctx, Event{Kind: EventRoleChanged, Reason: ReasonAdmin, UserID: id, Role: role},
 		`UPDATE authkit_users SET role=$1 WHERE id=$2 AND (password_hash IS NOT NULL OR issuer IS NOT NULL)`, role, id)
 }
 
 // Disable invalidates all sessions and outstanding links in the same update.
 func (s *Service) Disable(ctx context.Context, id string) error {
-	return s.change(ctx, Event{Kind: "disabled", UserID: id}, `UPDATE authkit_users SET disabled=1,
+	return s.change(ctx, Event{Kind: EventDisabled, UserID: id}, `UPDATE authkit_users SET disabled=1,
         revision=revision+1,link_digest=NULL,link_kind=NULL,link_until=NULL WHERE id=$1`, id)
 }
 
 // RevokeAll invalidates every current session, including the caller's.
 func (s *Service) RevokeAll(ctx context.Context, id string) error {
-	return s.change(ctx, Event{Kind: "revoked", UserID: id}, `UPDATE authkit_users SET revision=revision+1 WHERE id=$1`, id)
+	return s.change(ctx, Event{Kind: EventRevoked, UserID: id}, `UPDATE authkit_users SET revision=revision+1 WHERE id=$1`, id)
 }
 
 // Purge removes expired or invalidated sessions and clears expired link digests.
@@ -354,5 +354,5 @@ func (s *Service) LookupID(ctx context.Context, username string) (string, error)
 // Enable restores a disabled account. Previous sessions and links stay invalid.
 // A pending user needs a new invitation.
 func (s *Service) Enable(ctx context.Context, id string) error {
-	return s.change(ctx, Event{Kind: "enabled", UserID: id}, "UPDATE authkit_users SET disabled=0 WHERE id=$1 AND disabled=1", id)
+	return s.change(ctx, Event{Kind: EventEnabled, UserID: id}, "UPDATE authkit_users SET disabled=0 WHERE id=$1 AND disabled=1", id)
 }

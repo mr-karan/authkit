@@ -115,7 +115,7 @@ func (s *Service) redeem(ctx context.Context, kind, raw, password string) error 
 	if err != nil {
 		return ErrUnavailable
 	}
-	s.emit(ctx, Event{Kind: "password_set", Reason: kind, UserID: id, Username: username})
+	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: Reason(kind), UserID: id, Username: username})
 	if kind == "reset" {
 		s.enqueue(job{address: email, changed: true})
 	}
@@ -146,7 +146,7 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 	if err != nil {
 		return ErrUnavailable
 	}
-	s.emit(ctx, Event{Kind: "password_set", Reason: "change", UserID: user.ID, Username: user.Username})
+	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: ReasonChange, UserID: user.ID, Username: user.Username})
 	s.enqueue(job{address: email, changed: true})
 	return nil
 }
@@ -173,7 +173,7 @@ func (s *Service) CreateLocal(ctx context.Context, username, email, role, passwo
 	if err != nil {
 		return "", err
 	}
-	s.emit(ctx, Event{Kind: "created", Reason: "local", UserID: id, Username: username, Role: role})
+	s.emit(ctx, Event{Kind: EventCreated, Reason: ReasonLocal, UserID: id, Username: username, Role: role})
 	return id, nil
 }
 
@@ -196,7 +196,7 @@ func (s *Service) SetPassword(ctx context.Context, id, password string) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	s.emit(ctx, Event{Kind: "password_set", Reason: "admin", UserID: id, Username: username})
+	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: ReasonAdmin, UserID: id, Username: username})
 	s.enqueue(job{address: email, changed: true})
 	return nil
 }

@@ -58,19 +58,19 @@ func (s *Service) AdmitOIDC(admit Admit) loginhttp.SignIn {
 		ctx := r.Context()
 		e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
 		if id.Issuer == "" || id.Subject == "" {
-			e.Reason = "invalid_admission"
+			e.Reason = ReasonInvalidAdmission
 			s.failed(ctx, e, ErrDenied)
 			return ErrDenied
 		}
 		a, err := admit(ctx, id)
 		if err != nil {
-			e.Reason = "refused"
+			e.Reason = ReasonRefused
 			s.failed(ctx, e, nil)
 			return err
 		}
 		c, err := s.admit(ctx, id, a, &e)
 		if err == nil {
-			err = s.start(w, r, c, e)
+			err = s.start(w, r, c, &e)
 		}
 		if err != nil {
 			s.failed(ctx, e, err)
@@ -106,7 +106,7 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 		ok = ok && validEmail(a.Email)
 	}
 	if !ok || (a.Role != "" && s.roles[a.Role] == nil) {
-		e.Reason = "invalid_admission"
+		e.Reason = ReasonInvalidAdmission
 		return credential{}, ErrDenied
 	}
 	for range 2 {
@@ -117,11 +117,11 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
             WHERE issuer=$1 AND subject=$2`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &role, &disabled)
 		if errors.Is(err, sql.ErrNoRows) {
 			if !a.Create {
-				e.Reason = "not_provisioned"
+				e.Reason = ReasonNotProvisioned
 				return credential{}, ErrDenied
 			}
 			if !label.MatchString(a.Username) || a.Role == "" {
-				e.Reason = "invalid_admission"
+				e.Reason = ReasonInvalidAdmission
 				return credential{}, ErrDenied
 			}
 			c.id, c.revision = rand.Text(), 1
@@ -133,7 +133,7 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 			if n, err := res.RowsAffected(); err != nil {
 				return credential{}, ErrUnavailable
 			} else if n == 1 {
-				s.emit(ctx, Event{Kind: "created", Method: "oidc", Reason: "oidc", UserID: c.id, Username: a.Username,
+				s.emit(ctx, Event{Kind: EventCreated, Method: "oidc", Reason: ReasonOIDC, UserID: c.id, Username: a.Username,
 					Issuer: id.Issuer, Subject: id.Subject, Role: a.Role})
 				return c, nil
 			}
@@ -146,7 +146,7 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 		}
 		e.UserID = c.id
 		if disabled {
-			e.Reason = "disabled"
+			e.Reason = ReasonDisabled
 			return credential{}, ErrDenied
 		}
 		if email != nil {
@@ -156,7 +156,7 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 				return credential{}, ErrUnavailable
 			}
 			if taken {
-				e.Reason = "conflict"
+				e.Reason = ReasonConflict
 				return credential{}, ErrConflict
 			}
 		}
@@ -164,19 +164,18 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 		err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET email=$1,role=$2,oidc_groups=$3
             WHERE id=$4 AND disabled=0 RETURNING revision`, email, next, groups, c.id).Scan(&c.revision)
 		if errors.Is(err, sql.ErrNoRows) {
-			e.Reason = "disabled"
+			e.Reason = ReasonChanged
 			return credential{}, ErrDenied
 		}
 		if err != nil {
 			return credential{}, ErrUnavailable
 		}
 		if next != role {
-			s.emit(ctx, Event{Kind: "role_changed", Method: "oidc", Reason: "sign_in", UserID: c.id,
+			s.emit(ctx, Event{Kind: EventRoleChanged, Method: "oidc", Reason: ReasonSignIn, UserID: c.id,
 				Username: e.Username, Issuer: id.Issuer, Subject: id.Subject, Role: next})
 		}
-		e.Reason = "disabled"
 		return c, nil
 	}
-	e.Reason = "conflict"
+	e.Reason = ReasonConflict
 	return credential{}, ErrConflict
 }

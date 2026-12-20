@@ -25,9 +25,22 @@ import (
 	"github.com/mr-karan/authkit/login"
 )
 
-// ErrUsage reports a malformed command. Run's error then holds the usage
-// text without echoing any argument.
+// ErrUsage reports a malformed command. Run matches it via errors.Is on any
+// returned *Error with Usage set to true.
 var ErrUsage = errors.New("accountcli: invalid command")
+
+// Error describes a failed Run invocation. Reason is a single user-facing line
+// with no command usage block and no wrapped error suffix, and never echoes
+// secrets, file paths, or unknown usernames.
+type Error struct {
+	Reason string
+	Usage  bool
+	Err    error
+}
+
+func (e *Error) Error() string        { return e.Reason }
+func (e *Error) Unwrap() error        { return e.Err }
+func (e *Error) Is(target error) bool { return e.Usage && target == ErrUsage }
 
 // Usage describes the commands Run accepts.
 const Usage = `Commands:
@@ -191,7 +204,7 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func usage(reason string) error {
-	return fmt.Errorf("%w: %s\n\n%s", ErrUsage, reason, Usage)
+	return &Error{Reason: reason, Usage: true}
 }
 
 func say(w io.Writer, format string, args ...any) error {
@@ -213,10 +226,11 @@ func failure(cmd, username string, err error, denied string, minPasswordLen int)
 	case errors.Is(err, account.ErrDenied):
 		reason = "request denied"
 	}
-	if username == "" {
-		return fmt.Errorf("%s: %s: %w", cmd, reason, err)
+	msg := cmd + ": " + reason
+	if username != "" {
+		msg = fmt.Sprintf("%s %q: %s", cmd, username, reason)
 	}
-	return fmt.Errorf("%s %q: %s: %w", cmd, username, reason, err)
+	return &Error{Reason: msg, Err: err}
 }
 
 // password reads one line from stdin or a file.
@@ -226,25 +240,25 @@ func password(file string, stdin io.Reader) (string, error) {
 		f, err := os.Open(file)
 		if err != nil {
 			// The path may be a password typed in the wrong place.
-			return "", errors.New("accountcli: cannot open password file")
+			return "", &Error{Reason: "cannot open password file"}
 		}
 		defer f.Close()
 		src = f
 	} else if f, ok := stdin.(*os.File); ok && !devNull(f) {
 		if info, err := f.Stat(); err != nil || info.Mode()&os.ModeCharDevice != 0 {
-			return "", errors.New("accountcli: refusing to read a password from a terminal; pipe it in or use --password-file")
+			return "", &Error{Reason: "refusing to read a password from a terminal; pipe it in or use --password-file"}
 		}
 	}
 	if src == nil {
-		return "", errors.New("accountcli: no standard input")
+		return "", &Error{Reason: "no standard input"}
 	}
 	b, err := io.ReadAll(io.LimitReader(src, 4096))
 	if err != nil {
-		return "", errors.New("accountcli: cannot read password")
+		return "", &Error{Reason: "cannot read password"}
 	}
 	line, _, _ := bytes.Cut(b, []byte("\n"))
 	if line = bytes.TrimSuffix(line, []byte("\r")); len(line) == 0 {
-		return "", errors.New("accountcli: empty password")
+		return "", &Error{Reason: "empty password"}
 	}
 	return string(line), nil
 }

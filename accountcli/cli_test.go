@@ -151,8 +151,12 @@ func TestCustomMinPasswordLengthMessage(t *testing.T) {
 	t.Cleanup(s.Close)
 
 	err = accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org", "--password-stdin", "alice"}, strings.NewReader("short\n"), io.Discard)
-	if !errors.Is(err, account.ErrPassword) || !strings.Contains(err.Error(), "at least 10 characters") {
-		t.Fatalf("got %v, want ErrPassword mentioning 10 characters", err)
+	var ce *accountcli.Error
+	if !errors.Is(err, account.ErrPassword) || !errors.As(err, &ce) || ce.Usage || !strings.Contains(ce.Reason, "at least 10 characters") {
+		t.Fatalf("got %v, want *accountcli.Error wrapping ErrPassword mentioning 10 characters", err)
+	}
+	if strings.Contains(ce.Error(), "account:") || ce.Error() != ce.Reason {
+		t.Fatalf("error duplicated wrapped cause: %q", ce.Error())
 	}
 }
 
@@ -178,8 +182,12 @@ func TestUsage(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		err := accountcli.Run(t.Context(), s, args, strings.NewReader(secret), &out)
-		if !errors.Is(err, accountcli.ErrUsage) {
-			t.Fatalf("%v: got %v, want ErrUsage", args, err)
+		var ce *accountcli.Error
+		if !errors.Is(err, accountcli.ErrUsage) || !errors.As(err, &ce) || !ce.Usage || ce.Err != nil {
+			t.Fatalf("%v: got %T %v, want usage *accountcli.Error", args, err, err)
+		}
+		if strings.Contains(ce.Error(), "\n") || ce.Error() != ce.Reason {
+			t.Fatalf("%v: usage error should be a single line Reason: %q", args, ce.Error())
 		}
 		if strings.Contains(err.Error()+out.String(), secret) {
 			t.Fatalf("%v echoed an argument", args)
@@ -203,7 +211,8 @@ func TestPasswordSources(t *testing.T) {
 	secret := rand.Text()
 	err := add(strings.NewReader(""), "--password-file", secret)
 	var path *os.PathError
-	if err == nil || strings.Contains(err.Error(), secret) || errors.As(err, &path) {
+	var ce *accountcli.Error
+	if err == nil || !errors.As(err, &ce) || ce.Usage || ce.Err != nil || strings.Contains(err.Error(), secret) || errors.As(err, &path) {
 		t.Fatalf("missing password file: %v", err)
 	}
 

@@ -1,0 +1,262 @@
+// Package accountcli runs administrative account commands, so an
+// application can offer them as a subcommand such as "app user add alice".
+// It reads passwords from standard input or a file, never from arguments,
+// and never prints a password, hash, token or session.
+//
+//	err := accountcli.Run(ctx, accounts, os.Args[2:], os.Stdin, os.Stdout)
+//	if errors.Is(err, accountcli.ErrUsage) {
+//	    os.Exit(2)
+//	}
+package accountcli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"text/tabwriter"
+
+	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/login"
+)
+
+// ErrUsage reports a malformed command. Run's error then holds the usage
+// text without echoing any argument.
+var ErrUsage = errors.New("accountcli: invalid command")
+
+// Usage describes the commands Run accepts.
+const Usage = `Commands:
+  add --role ROLE --email ADDRESS (--password-stdin | --password-file PATH) [--if-absent] USERNAME
+      Create a local account with a password.
+  add --role ROLE --oidc-issuer URL --oidc-subject SUBJECT [--email ADDRESS] [--if-absent] USERNAME
+      Provision an account for an exact OIDC identity.
+  passwd (--password-stdin | --password-file PATH) USERNAME
+      Replace a local password and end every session of the account.
+  role USERNAME ROLE      Change the account's role.
+  disable USERNAME        End every session and refuse sign-in.
+  enable USERNAME         Allow sign-in again. Old sessions stay ended.
+  revoke USERNAME         End every session of the account.
+  delete USERNAME         Remove the account and its sessions.
+  list                    Show every account.
+
+Flags may follow the username. --if-absent succeeds without changes when the
+username exists. --password-stdin reads one line from standard input, which
+must not be a terminal. A password file holds one line.
+`
+
+// Run executes one command against svc. args excludes the program and
+// subcommand names, for example []string{"add", "--role", "admin", ...}.
+// Results go to stdout. The help command prints Usage. Pass the same svc
+// configuration as the server so roles and password policy match.
+func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) == 0 {
+		return usage("missing command")
+	}
+	cmd, args := args[0], args[1:]
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	role := fs.String("role", "", "")
+	email := fs.String("email", "", "")
+	fromStdin := fs.Bool("password-stdin", false, "")
+	fromFile := fs.String("password-file", "", "")
+	ifAbsent := fs.Bool("if-absent", false, "")
+	issuer := fs.String("oidc-issuer", "", "")
+	subject := fs.String("oidc-subject", "", "")
+	names, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	allowed := map[string][]string{
+		"add":    {"role", "email", "password-stdin", "password-file", "if-absent", "oidc-issuer", "oidc-subject"},
+		"passwd": {"password-stdin", "password-file"},
+	}
+	arity := map[string]int{"add": 1, "passwd": 1, "role": 2, "disable": 1, "enable": 1, "revoke": 1, "delete": 1, "list": 0, "help": 0}
+	want, known := arity[cmd]
+	if !known {
+		return usage("unknown command")
+	}
+	var extra bool
+	fs.Visit(func(f *flag.Flag) {
+		ok := false
+		for _, name := range allowed[cmd] {
+			ok = ok || name == f.Name
+		}
+		extra = extra || !ok
+	})
+	if extra {
+		return usage("flag not accepted by " + cmd)
+	}
+	if len(names) != want {
+		return usage(fmt.Sprintf("%s takes %d argument(s)", cmd, want))
+	}
+	oidc := *issuer != "" || *subject != ""
+	if (cmd == "passwd" || (cmd == "add" && !oidc)) && *fromStdin == (*fromFile != "") {
+		return usage("give exactly one of --password-stdin and --password-file")
+	}
+	read := func() (string, error) { return password(*fromFile, stdin) }
+
+	switch cmd {
+	case "help":
+		_, err := io.WriteString(stdout, Usage)
+		return err
+	case "list":
+		return list(ctx, svc, stdout)
+	case "add":
+		switch {
+		case *role == "":
+			return usage("add needs --role")
+		case oidc && (*issuer == "" || *subject == ""):
+			return usage("add needs both --oidc-issuer and --oidc-subject")
+		case oidc && (*fromStdin || *fromFile != ""):
+			return usage("an OIDC account has no password")
+		case !oidc && *email == "":
+			return usage("a local account needs --email")
+		}
+		if *ifAbsent {
+			if _, err := svc.LookupID(ctx, names[0]); err == nil {
+				return say(stdout, "%s exists, unchanged\n", names[0])
+			}
+		}
+		if oidc {
+			err = svc.ProvisionOIDC(ctx, names[0], *email, *role, login.ExternalID{Issuer: *issuer, Subject: *subject})
+		} else {
+			var pw string
+			if pw, err = read(); err != nil {
+				return err
+			}
+			_, err = svc.CreateLocal(ctx, names[0], *email, *role, pw)
+		}
+		if errors.Is(err, account.ErrConflict) && *ifAbsent {
+			if _, lookup := svc.LookupID(ctx, names[0]); lookup == nil {
+				return say(stdout, "%s exists, unchanged\n", names[0])
+			}
+		}
+		if err != nil {
+			return failure("add", names[0], err, "invalid username, email, role or identity")
+		}
+		return say(stdout, "created %s\n", names[0])
+	}
+
+	id, err := svc.LookupID(ctx, names[0])
+	if err != nil {
+		return failure(cmd, names[0], err, "no such account")
+	}
+	var done string
+	switch cmd {
+	case "passwd":
+		var pw string
+		if pw, err = read(); err != nil {
+			return err
+		}
+		err, done = svc.SetPassword(ctx, id, pw), "set the password of"
+	case "role":
+		err, done = svc.SetRole(ctx, id, names[1]), "changed the role of"
+	case "disable":
+		err, done = svc.Disable(ctx, id), "disabled"
+	case "enable":
+		err, done = svc.Enable(ctx, id), "enabled"
+	case "revoke":
+		err, done = svc.RevokeAll(ctx, id), "ended every session of"
+	case "delete":
+		err, done = svc.Delete(ctx, id), "deleted"
+	}
+	if err != nil {
+		reasons := map[string]string{"passwd": "not a local account", "role": "unknown role or pending account",
+			"enable": "account is not disabled"}
+		return failure(cmd, names[0], err, reasons[cmd])
+	}
+	return say(stdout, "%s %s\n", done, names[0])
+}
+
+// parse accepts flags before and after positional arguments.
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	var names []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			// The flag package names the flag but never its value.
+			return nil, usage(err.Error())
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return names, nil
+		}
+		names, args = append(names, args[0]), args[1:]
+	}
+}
+
+func usage(reason string) error {
+	return fmt.Errorf("%w: %s\n\n%s", ErrUsage, reason, Usage)
+}
+
+func say(w io.Writer, format string, args ...any) error {
+	_, err := fmt.Fprintf(w, format, args...)
+	return err
+}
+
+// failure explains an account error. The username is safe to show.
+func failure(cmd, username string, err error, denied string) error {
+	reason := "account storage unavailable"
+	switch {
+	case errors.Is(err, account.ErrConflict):
+		reason = "username, email or identity already in use"
+	case errors.Is(err, account.ErrPassword):
+		reason = "password rejected: use at least 15 characters and avoid blocked passwords"
+	case errors.Is(err, account.ErrDenied) && denied != "":
+		reason = denied
+	case errors.Is(err, account.ErrDenied):
+		reason = "request denied"
+	}
+	return fmt.Errorf("%s %q: %s: %w", cmd, username, reason, err)
+}
+
+// password reads one line from stdin or a file.
+func password(file string, stdin io.Reader) (string, error) {
+	src := stdin
+	if file != "" {
+		f, err := os.Open(file)
+		if err != nil {
+			return "", fmt.Errorf("accountcli: open password file: %w", err)
+		}
+		defer f.Close()
+		src = f
+	} else if f, ok := stdin.(*os.File); ok {
+		if info, err := f.Stat(); err != nil || info.Mode()&os.ModeCharDevice != 0 {
+			return "", errors.New("accountcli: refusing to read a password from a terminal; pipe it in or use --password-file")
+		}
+	}
+	if src == nil {
+		return "", errors.New("accountcli: no standard input")
+	}
+	b, err := io.ReadAll(io.LimitReader(src, 4096))
+	if err != nil {
+		return "", errors.New("accountcli: read password")
+	}
+	line, _, _ := bytes.Cut(b, []byte("\n"))
+	return string(bytes.TrimSuffix(line, []byte("\r"))), nil
+}
+
+func list(ctx context.Context, svc *account.Service, stdout io.Writer) error {
+	records, err := svc.List(ctx)
+	if err != nil {
+		return failure("list", "", err, "")
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "USERNAME\tROLE\tKIND\tSTATE\tEMAIL")
+	for _, r := range records {
+		kind, state := "local", "active"
+		if r.Issuer != "" {
+			kind = "oidc"
+		}
+		if r.Pending {
+			state = "pending"
+		}
+		if r.Disabled {
+			state = "disabled"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.Username, r.Role, kind, state, r.Email)
+	}
+	return tw.Flush()
+}

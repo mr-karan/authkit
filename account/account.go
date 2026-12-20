@@ -15,6 +15,7 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -59,7 +60,7 @@ var (
 )
 
 // Config describes a single app. Use a trusted HTTPS origin without a path.
-// Development permits HTTP on the IPv4 loopback interface only.
+// Development permits HTTP on 127.0.0.1, localhost or [::1] only.
 type Config struct {
 	DB          *sql.DB
 	Origin      string
@@ -96,6 +97,9 @@ type Service struct {
 	limits         limiter
 }
 
+// loopback matches the hosts login permits under AllowLoopbackHTTP.
+var loopback = []string{"127.0.0.1", "localhost", "::1"}
+
 var label = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 
 func validEmail(s string) bool {
@@ -112,7 +116,7 @@ func New(cfg Config) (*Service, error) {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != cfg.Origin ||
 		u.Host != strings.ToLower(u.Host) || strings.HasSuffix(u.Host, ":") ||
 		(u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") ||
-		(u.Scheme != "https" && !(cfg.Development && u.Scheme == "http" && u.Hostname() == "127.0.0.1")) ||
+		(u.Scheme != "https" && !(cfg.Development && u.Scheme == "http" && slices.Contains(loopback, u.Hostname()))) ||
 		cfg.DB == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
 		return nil, errors.New("account: invalid origin, database, cookie name or roles")
 	}

@@ -30,9 +30,9 @@ func init() {
 }
 
 // AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
-// have been applied to db in the active non-temporary search_path
-// (authkit_users, authkit_sessions, and step 2's oidc_groups column exist as
-// regular or partitioned tables).
+// have been applied to db so authkit_users (with step 2's oidc_groups column)
+// and authkit_sessions resolve via search_path to persistent regular or
+// partitioned tables.
 func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	if db == nil {
 		return false, errors.New("postgres: nil database")
@@ -41,20 +41,18 @@ func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	err := db.QueryRowContext(ctx, `SELECT EXISTS (
 			SELECT 1
 			FROM pg_class c
-			JOIN pg_namespace n ON n.oid = c.relnamespace
 			JOIN pg_attribute a ON a.attrelid = c.oid
-			WHERE c.relname = 'authkit_users'
+			WHERE c.oid = to_regclass('authkit_users')
 			  AND c.relkind IN ('r', 'p')
-			  AND n.nspname = ANY (current_schemas(false))
+			  AND c.relpersistence <> 't'
 			  AND a.attname = 'oidc_groups'
 			  AND NOT a.attisdropped
 		) AND EXISTS (
 			SELECT 1
 			FROM pg_class c
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE c.relname = 'authkit_sessions'
+			WHERE c.oid = to_regclass('authkit_sessions')
 			  AND c.relkind IN ('r', 'p')
-			  AND n.nspname = ANY (current_schemas(false))
+			  AND c.relpersistence <> 't'
 		)`).Scan(&ready)
 	if err != nil {
 		return false, err

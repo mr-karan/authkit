@@ -198,4 +198,59 @@ func TestAccountsReady(t *testing.T) {
 	if _, err := postgres.AccountsReady(cancelled, db); err == nil {
 		t.Fatal("ignored cancelled context")
 	}
+
+	t.Run("search_path resolution", func(t *testing.T) {
+		migratedDB, migrated := openIsolatedSchema(t)
+		migratedDB.SetMaxOpenConns(1)
+		for _, step := range postgres.AccountMigrations {
+			_, err := migratedDB.Exec(step)
+			check(t, err)
+		}
+		step1DB, step1 := openIsolatedSchema(t)
+		_, err := step1DB.Exec(postgres.AccountMigrations[0])
+		check(t, err)
+		viewDB, views := openIsolatedSchema(t)
+		_, err = viewDB.Exec(`CREATE VIEW authkit_users AS SELECT ''::text AS id, ''::text AS oidc_groups; CREATE VIEW authkit_sessions AS SELECT ''::text AS digest`)
+		check(t, err)
+		emptyDB, empty := openIsolatedSchema(t)
+		emptyDB.SetMaxOpenConns(1)
+
+		checkPath := func(t *testing.T, conn *sql.DB, path string, want bool) {
+			t.Helper()
+			_, err := conn.Exec("SET search_path TO " + path)
+			check(t, err)
+			got, err := postgres.AccountsReady(ctx, conn)
+			check(t, err)
+			if got != want {
+				t.Fatalf("search_path=%s: ready=%v, want %v", path, got, want)
+			}
+		}
+
+		t.Run("step 1 before migrated", func(t *testing.T) {
+			checkPath(t, emptyDB, step1+", "+migrated, false)
+		})
+		t.Run("views before migrated", func(t *testing.T) {
+			checkPath(t, emptyDB, views+", "+migrated, false)
+		})
+		t.Run("explicit pg_temp with temp tables only", func(t *testing.T) {
+			_, err := emptyDB.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT); CREATE TEMP TABLE authkit_sessions (digest TEXT)`)
+			check(t, err)
+			t.Cleanup(func() {
+				_, err := emptyDB.Exec(`DROP TABLE IF EXISTS pg_temp.authkit_users, pg_temp.authkit_sessions`)
+				check(t, err)
+			})
+			checkPath(t, emptyDB, "pg_temp, "+empty, false)
+		})
+		t.Run("empty before migrated", func(t *testing.T) {
+			checkPath(t, emptyDB, empty+", "+migrated, true)
+		})
+		t.Run("temp table shadowing migrated", func(t *testing.T) {
+			_, err := migratedDB.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT)`)
+			check(t, err)
+			checkPath(t, migratedDB, migrated, false)
+			_, err = migratedDB.Exec(`DROP TABLE pg_temp.authkit_users`)
+			check(t, err)
+			checkPath(t, migratedDB, migrated, true)
+		})
+	})
 }

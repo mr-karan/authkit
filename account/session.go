@@ -55,7 +55,8 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 }
 
 // SignInOIDC is a loginhttp.SignIn hook for verified callbacks. Accounts
-// must have been provisioned for this exact issuer and subject.
+// must have been provisioned for this exact issuer and subject. It stores no
+// groups and clears any snapshot an earlier AdmitOIDC sign-in stored.
 func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
 	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
 	if id.Issuer == "" || id.Subject == "" {
@@ -65,8 +66,8 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 	}
 	var c credential
 	var disabled bool
-	err := s.db.QueryRowContext(r.Context(), `SELECT id,revision,username,disabled FROM authkit_users
-        WHERE issuer=$1 AND subject=$2`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &disabled)
+	err := s.db.QueryRowContext(r.Context(), `UPDATE authkit_users SET oidc_groups=NULL
+        WHERE issuer=$1 AND subject=$2 RETURNING id,revision,username,disabled`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &disabled)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		e.Reason, err = "not_provisioned", ErrDenied

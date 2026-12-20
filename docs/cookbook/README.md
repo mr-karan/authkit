@@ -152,7 +152,7 @@ The more specific paths take precedence over `/auth/` on `http.ServeMux`. Define
 - **Uniqueness.** Usernames are unique across all accounts. An email address, when present, is unique across all accounts. OIDC accounts may have no email, and any number of them can lack one. Local accounts always have one. A taken username or email refuses the sign-in with `account.ErrConflict`. Choose usernames that cannot collide with local accounts, or handle the conflict in `failed`.
 - **Groups are data.** `User.Groups` holds the snapshot from the last sign-in. Use it in your own access checks. It changes only when the person signs in again.
 
-To keep pre-provisioning only, pass `accounts.SignInOIDC` instead. It admits exact subjects created with `ProvisionOIDC` and stores no groups.
+To keep pre-provisioning only, pass `accounts.SignInOIDC` instead. It admits exact subjects created with `ProvisionOIDC`. It stores no groups and clears any snapshot an earlier `AdmitOIDC` sign-in stored, so `User.Groups` is nil.
 
 ## Password and OIDC on one account store
 

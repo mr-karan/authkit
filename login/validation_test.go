@@ -1,9 +1,11 @@
 package login
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDestination(t *testing.T) {
@@ -72,4 +74,25 @@ func TestConfiguration(t *testing.T) {
 	if strings.Contains(fmt.Sprintf("%+v %#v", good, good), "must-be-redacted") {
 		t.Fatal("credential in formatted config")
 	}
+
+	for _, bad := range []time.Duration{-time.Second, 29 * time.Second, time.Hour + time.Second} {
+		if _, err := New(t.Context(), Config{CookiePrefix: "x", Providers: []Provider{good}, AttemptLifetime: bad}, noopStore{}); err == nil {
+			t.Fatalf("accepted AttemptLifetime %v", bad)
+		}
+	}
+	for _, bad := range []int{-1, 33} {
+		if _, err := New(t.Context(), Config{CookiePrefix: "x", Providers: []Provider{good}, MaxPending: bad}, noopStore{}); err == nil {
+			t.Fatalf("accepted MaxPending %d", bad)
+		}
+	}
+}
+
+type noopStore struct{}
+
+func (noopStore) Put(context.Context, [32]byte, Attempt, time.Time) error {
+	return nil
+}
+
+func (noopStore) Take(context.Context, [32]byte, time.Time) (Attempt, bool, error) {
+	return Attempt{}, false, nil
 }

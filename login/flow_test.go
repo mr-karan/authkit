@@ -893,3 +893,117 @@ func TestClaimOverage(t *testing.T) {
 		}
 	})
 }
+
+func TestClaimGenerics(t *testing.T) {
+	type roleMeta struct {
+		Level int `json:"level"`
+	}
+	i := logintest.New(t)
+	i.Provider.TokenClaims = []string{"meta", "tenant_id", "active", "null_claim", "counts"}
+	i.Provider.UserInfoClaims = []string{"ui_meta"}
+	i.SetUserInfo(map[string]any{
+		"sub":     "person-1",
+		"ui_meta": map[string]int{"level": 3},
+	})
+	c := newClient(t, i.Config())
+
+	res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{
+		"meta":       map[string]int{"level": 2},
+		"tenant_id":  42,
+		"active":     true,
+		"null_claim": nil,
+		"counts":     map[string]int{"a": 1, "b": 2},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Identity
+
+	if m, ok := login.TokenClaim[roleMeta](id, "meta"); !ok || m.Level != 2 {
+		t.Fatalf("TokenClaim(meta) = (%+v, %v)", m, ok)
+	}
+	if m, ok := login.Claim[roleMeta](id, "meta"); !ok || m.Level != 2 {
+		t.Fatalf("Claim(meta) = (%+v, %v)", m, ok)
+	}
+	if tid, ok := login.TokenClaim[int64](id, "tenant_id"); !ok || tid != 42 {
+		t.Fatalf("TokenClaim(tenant_id) = (%d, %v)", tid, ok)
+	}
+	if active, ok := login.TokenClaim[bool](id, "active"); !ok || !active {
+		t.Fatalf("TokenClaim(active) = (%v, %v)", active, ok)
+	}
+	if counts, ok := login.Claim[map[string]int](id, "counts"); !ok || counts["a"] != 1 || counts["b"] != 2 {
+		t.Fatalf("Claim(counts) = (%v, %v)", counts, ok)
+	}
+	if m, ok := login.Claim[roleMeta](id, "ui_meta"); !ok || m.Level != 3 {
+		t.Fatalf("Claim(ui_meta) = (%+v, %v)", m, ok)
+	}
+	if _, ok := login.TokenClaim[roleMeta](id, "ui_meta"); ok {
+		t.Fatal("UserInfo claim satisfied TokenClaim")
+	}
+	if _, ok := login.Claim[roleMeta](id, "missing"); ok {
+		t.Fatal("missing claim succeeded")
+	}
+	if _, ok := login.Claim[roleMeta](id, "null_claim"); ok {
+		t.Fatal("null claim succeeded")
+	}
+	if _, ok := login.Claim[string](id, "tenant_id"); ok {
+		t.Fatal("mismatched type succeeded")
+	}
+	if _, ok := login.Claim[*roleMeta](id, "null_claim"); ok {
+		t.Fatal("null pointer claim succeeded")
+	}
+}
+
+func TestConfigClockAndLimits(t *testing.T) {
+	i := logintest.New(t)
+	now := time.Now()
+	cfg := i.Config()
+	cfg.Now = func() time.Time { return now }
+	cfg.AttemptLifetime = 2 * time.Minute
+	cfg.MaxPending = 2
+
+	store, err := attempt.NewMemory(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := login.New(t.Context(), cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := login.Request{Method: http.MethodGet}
+	first, err := c.Begin(t.Context(), "test", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Cookie.MaxAge != 120 {
+		t.Fatalf("cookie MaxAge = %d, want 120", first.Cookie.MaxAge)
+	}
+	r.Cookies = append(r.Cookies, first.Cookie)
+	second, err := c.Begin(t.Context(), "test", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Cookies = append(r.Cookies, second.Cookie)
+	_, err = c.Begin(t.Context(), "test", r)
+	failure(t, err, login.Limited, "too_many_attempts")
+
+	// Advance clock right to AttemptLifetime: attempt must be expired.
+	u, err := url.Parse(i.Authorize(t, first.URL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	_, _, err = c.Finish(t.Context(), "test", login.Request{
+		Method:      http.MethodGet,
+		RawQuery:    u.RawQuery,
+		EscapedPath: u.EscapedPath(),
+		Cookies:     []*http.Cookie{first.Cookie},
+	})
+	failure(t, err, login.Denied, "state_invalid")
+
+	// iat ahead of injected clock beyond 1m skew is rejected.
+	now = time.Now()
+	cb := begin(t, c, i, map[string]any{"iat": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix()})
+	_, _, err = c.Finish(t.Context(), "test", cb)
+	failure(t, err, login.Denied, "")
+}

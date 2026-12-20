@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	lifetime   = 5 * time.Minute
-	maxPending = 4
+	defaultLifetime   = 5 * time.Minute
+	defaultMaxPending = 4
 )
 
 // Attempt holds private, short-lived data. Never log it or send it to a browser.
@@ -67,10 +67,12 @@ type Result struct {
 
 // Client is an immutable registry of providers and is safe for concurrent use.
 type Client struct {
-	providers map[string]*provider
-	store     AttemptStore
-	clock     func() time.Time
-	prefix    string
+	providers       map[string]*provider
+	store           AttemptStore
+	clock           func() time.Time
+	prefix          string
+	attemptLifetime time.Duration
+	maxPending      int
 }
 
 // HasProvider reports whether key names a configured provider.
@@ -108,7 +110,7 @@ func (c *Client) cookie(p *provider, state, binding string) *http.Cookie {
 		HttpOnly: true,
 		Secure:   p.secure,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(lifetime / time.Second),
+		MaxAge:   int(c.attemptLifetime / time.Second),
 	}
 }
 
@@ -129,7 +131,7 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 	for _, ck := range r.Cookies {
 		if ck != nil && strings.HasPrefix(ck.Name, prefix) && len(ck.Name) == len(cookie.Name) {
 			names[ck.Name] = true
-			if len(names) >= maxPending {
+			if len(names) >= c.maxPending {
 				return Start{}, p.fail(Limited, "start", "too_many_attempts")
 			}
 		}
@@ -149,7 +151,7 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 		Nonce:       random(),
 		Verifier:    oauth2.GenerateVerifier(),
 		Next:        next,
-		Expires:     now.Add(lifetime),
+		Expires:     now.Add(c.attemptLifetime),
 	}
 	if err := c.store.Put(ctx, digest(c.prefix, key, state, binding), a, now); err != nil {
 		if errors.Is(err, ErrFull) {

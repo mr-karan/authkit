@@ -33,8 +33,11 @@ type Config struct {
 	Providers         []Provider
 	Transport         http.RoundTripper
 	Timeout           time.Duration
-	AllowLoopbackHTTP bool // development only
-	LazyDiscovery     bool // defer discovery until first Begin or Finish
+	AllowLoopbackHTTP bool             // development only
+	LazyDiscovery     bool             // defer discovery until first Begin or Finish
+	Now               func() time.Time // defaults to time.Now
+	AttemptLifetime   time.Duration    // default 5m; allowed range 30s to 1h
+	MaxPending        int              // default 4; allowed range 1 to 32
 }
 
 // Auth describes how the client authenticates at the token endpoint.
@@ -243,14 +246,30 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 10 * time.Second
 	}
+	if cfg.AttemptLifetime == 0 {
+		cfg.AttemptLifetime = defaultLifetime
+	} else if cfg.AttemptLifetime < 30*time.Second || cfg.AttemptLifetime > time.Hour {
+		return nil, invalid("", "AttemptLifetime")
+	}
+	if cfg.MaxPending == 0 {
+		cfg.MaxPending = defaultMaxPending
+	} else if cfg.MaxPending < 1 || cfg.MaxPending > 32 {
+		return nil, invalid("", "MaxPending")
+	}
+	clock := cfg.Now
+	if clock == nil {
+		clock = time.Now
+	}
 	if cfg.Transport == nil {
 		cfg.Transport = http.DefaultTransport
 	}
 	c := &Client{
-		prefix:    "__Host-" + cfg.CookiePrefix + "-oidc-",
-		store:     store,
-		providers: make(map[string]*provider),
-		clock:     time.Now,
+		prefix:          "__Host-" + cfg.CookiePrefix + "-oidc-",
+		store:           store,
+		providers:       make(map[string]*provider),
+		clock:           clock,
+		attemptLifetime: cfg.AttemptLifetime,
+		maxPending:      cfg.MaxPending,
 	}
 	urls, paths := map[string]bool{}, map[string]bool{}
 	for _, reg := range cfg.Providers {

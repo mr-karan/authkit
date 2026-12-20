@@ -111,6 +111,31 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 	return id.ClaimStrings(name)
 }
 
+// Claim unmarshals a selected ID token or UserInfo claim into T.
+// Missing, null, or malformed values return the zero value and false.
+func Claim[T any](id Identity, name string) (T, bool) {
+	var zero T
+	if id.Source(name) == Missing || isJSONNull(id.Claims[name]) {
+		return zero, false
+	}
+	var out T
+	if json.Unmarshal(id.Claims[name], &out) != nil {
+		return zero, false
+	}
+	return out, true
+}
+
+// TokenClaim unmarshals a selected signed ID token claim into T.
+// UserInfo-sourced, missing, null, or malformed values return the zero value
+// and false.
+func TokenClaim[T any](id Identity, name string) (T, bool) {
+	var zero T
+	if id.Source(name) != IDToken {
+		return zero, false
+	}
+	return Claim[T](id, name)
+}
+
 // ClaimKeys reads the member names of a JSON object from a selected ID token
 // or UserInfo claim, for providers that send groups or roles as an object
 // keyed by name. It returns each name once, sorted, and discards the values.

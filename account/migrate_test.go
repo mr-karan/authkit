@@ -36,9 +36,10 @@ func TestMigrations(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) { upgrade(t, open(t, true), true) })
 }
 
-// apply runs one step as the operations guide describes. SQLite turns
-// foreign keys off outside the transaction and checks them before commit.
-func apply(t *testing.T, db *sql.DB, postgres bool, step string) error {
+// apply runs a step as the operations guide describes, with any statements
+// around it in the same transaction. SQLite turns foreign keys off outside
+// the transaction and checks them before commit.
+func apply(t *testing.T, db *sql.DB, postgres bool, queries ...string) error {
 	t.Helper()
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -52,8 +53,10 @@ func apply(t *testing.T, db *sql.DB, postgres bool, step string) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	check(t, err)
 	defer tx.Rollback()
-	if _, err := tx.Exec(step); err != nil {
-		return err
+	for _, q := range queries {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
 	}
 	if !postgres {
 		var broken int
@@ -194,32 +197,34 @@ func TestSQLiteMigrationKeepsAppRows(t *testing.T) {
 	}
 }
 
-// SQLite cannot rename a table under a view that names it. The step fails
-// without changes. Dropping and recreating the view around it works.
+// SQLite cannot rename a table under a view, or a trigger on another table,
+// that names it. The step fails without changes. Dropping and recreating the
+// object around the step, in the same transaction, works.
 func TestSQLiteMigrationWithView(t *testing.T) {
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "app.db")+"?_pragma=busy_timeout(5000)")
-	check(t, err)
-	defer db.Close()
-	appTable(t, db, "")
-	const view = `CREATE VIEW admins AS SELECT id FROM authkit_users WHERE role='admin'`
-	_, err = db.Exec(view)
-	check(t, err)
-	if apply(t, db, false, SQLiteMigrations[1]) == nil {
-		t.Fatal("step ran under a dependent view")
-	}
-	var users int
-	check(t, db.QueryRow(`SELECT COUNT(*) FROM admins`).Scan(&users))
-	if users != 1 {
-		t.Fatal("failed step changed data")
-	}
-	_, err = db.Exec(`DROP VIEW admins`)
-	check(t, err)
-	check(t, apply(t, db, false, SQLiteMigrations[1]))
-	_, err = db.Exec(view)
-	check(t, err)
-	check(t, db.QueryRow(`SELECT COUNT(*) FROM admins`).Scan(&users))
-	if users != 1 {
-		t.Fatal("view lost rows")
+	for _, o := range []struct{ create, drop string }{
+		{`CREATE VIEW admins AS SELECT id FROM authkit_users WHERE role='admin'`, `DROP VIEW admins`},
+		{`CREATE TRIGGER touch AFTER INSERT ON reports BEGIN
+			UPDATE authkit_users SET revision = revision + 1 WHERE id = new.owner; END`, `DROP TRIGGER touch`},
+	} {
+		db := sqliteDB(t, false)
+		appTable(t, db, "")
+		_, err := db.Exec(o.create)
+		check(t, err)
+		if err := apply(t, db, false, SQLiteMigrations[1]); err == nil || !strings.Contains(err.Error(), "authkit_users") {
+			t.Fatalf("step ran under a dependent object: %v", err)
+		}
+		if n, ref := owner(t, db); n != 1 || ref.String != "u1" {
+			t.Fatal("failed step changed data")
+		}
+		check(t, apply(t, db, false, o.drop, SQLiteMigrations[1], o.create))
+		_, err = db.Exec(`INSERT INTO reports (id,owner) VALUES (2,'u1')`)
+		check(t, err)
+		var objects, revision int
+		check(t, db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('admins','touch')`).Scan(&objects))
+		check(t, db.QueryRow(`SELECT revision FROM authkit_users WHERE id='u1'`).Scan(&revision))
+		if objects != 1 || (strings.Contains(o.create, "TRIGGER") && revision != 2) {
+			t.Fatalf("object lost: %d objects, revision %d", objects, revision)
+		}
 	}
 }
 
@@ -370,4 +375,63 @@ func TestSQLiteStepTwoRefusesUnknownShapes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Triggers and indexes on authkit_users would go with the old table, so step
+// 2 refuses them, on a fresh install and with the documented procedure.
+// Dropped before the step and recreated after, in the same transaction, they
+// survive.
+func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
+	const cause = "drop triggers and indexes on authkit_users before this step"
+	for _, o := range []struct{ name, create, drop string }{
+		{"stamp", `CREATE TRIGGER stamp AFTER UPDATE OF role ON authkit_users BEGIN
+			UPDATE reports SET owner = new.id WHERE owner = old.id; END`, `DROP TRIGGER stamp`},
+		{"users_role", `CREATE INDEX users_role ON authkit_users (role)`, `DROP INDEX users_role`},
+	} {
+		present := func(db *sql.DB) bool {
+			var n int
+			check(t, db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE name=$1`, o.name).Scan(&n))
+			return n == 1
+		}
+		t.Run("fresh "+o.name, func(t *testing.T) {
+			db := sqliteDB(t, true)
+			for _, q := range []string{SQLiteMigrations[0],
+				`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
+				o.create} {
+				_, err := db.Exec(q)
+				check(t, err)
+			}
+			refuses(t, db, cause)
+			if !present(db) {
+				t.Fatal("refused step dropped the object")
+			}
+			tx, err := db.Begin()
+			check(t, err)
+			defer tx.Rollback()
+			for _, q := range []string{o.drop, SQLiteMigrations[1], o.create} {
+				_, err := tx.Exec(q)
+				check(t, err)
+			}
+			check(t, tx.Commit())
+			if !present(db) {
+				t.Fatal("object lost")
+			}
+		})
+		t.Run("populated "+o.name, func(t *testing.T) {
+			db := sqliteDB(t, false)
+			appTable(t, db, "ON DELETE CASCADE")
+			_, err := db.Exec(o.create)
+			check(t, err)
+			if err := apply(t, db, false, SQLiteMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+				t.Fatalf("got %v, want %q", err, cause)
+			}
+			if n, owner := owner(t, db); n != 1 || owner.String != "u1" || !present(db) {
+				t.Fatal("refused step changed the database")
+			}
+			check(t, apply(t, db, false, o.drop, SQLiteMigrations[1], o.create))
+			if !present(db) {
+				t.Fatal("object lost")
+			}
+		})
+	}
 }

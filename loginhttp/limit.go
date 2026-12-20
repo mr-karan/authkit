@@ -2,9 +2,10 @@ package loginhttp
 
 import (
 	"math"
-	"strconv"
 	"sync"
 	"time"
+
+	"github.com/mr-karan/authkit/ratelimit"
 )
 
 // bucket is a token bucket shared by every client of one Web.
@@ -28,22 +29,41 @@ func (b *bucket) take(now time.Time) bool {
 	return true
 }
 
-// retryAfter is the whole number of seconds until one token returns.
-func (b *bucket) retryAfter() string {
-	return strconv.Itoa(max(1, int(math.Ceil(1/b.rate))))
-}
-
 // WithStartLimit returns a copy of web whose Begin starts at most perSecond
 // sign-ins on average, with bursts of up to burst, across all clients and
 // providers. A start over the limit fails with a login.Failure of kind
 // login.Limited and reason rate_limited, and writes no attempt. The handler
 // pair also sets Retry-After before calling the failure handler. The limit is
-// per process: put a distributed limit at the edge for several replicas.
-// It panics unless perSecond is positive and finite and burst is at least 1.
+// per process: use WithRateLimiter or a distributed edge limiter for several
+// replicas. It panics unless perSecond is positive and finite and burst is at
+// least 1.
 func (web *Web) WithStartLimit(perSecond float64, burst int) *Web {
 	if !(perSecond > 0) || math.IsInf(perSecond, 1) || burst < 1 {
 		panic("loginhttp: invalid start limit")
 	}
-	return &Web{client: web.client, starts: &bucket{rate: perSecond, burst: float64(burst),
-		tokens: float64(burst), last: time.Now()}}
+	return &Web{
+		client: web.client,
+		clock:  web.clock,
+		starts: &bucket{rate: perSecond, burst: float64(burst), tokens: float64(burst), last: web.now()},
+	}
+}
+
+// WithRateLimiter returns a copy of web that gates Begin through limiter,
+// allowing at most limit starts per window across all clients and providers.
+// A start over the limit fails with login.Limited and reason rate_limited
+// (and Retry-After on Handlers). A limiter error fails closed with
+// login.Unavailable and reason rate_limit_unavailable.
+// It panics unless limiter is non-nil, limit is at least 1, and window is
+// positive.
+func (web *Web) WithRateLimiter(limiter ratelimit.Limiter, limit int, window time.Duration) *Web {
+	if limiter == nil || limit < 1 || window <= 0 {
+		panic("loginhttp: invalid rate limiter")
+	}
+	return &Web{
+		client:  web.client,
+		clock:   web.clock,
+		limiter: limiter,
+		limit:   limit,
+		window:  window,
+	}
 }

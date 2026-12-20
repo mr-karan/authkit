@@ -32,10 +32,10 @@ func migratedAccountDB(t *testing.T) *sql.DB {
 }
 
 func TestAccountsConformance(t *testing.T) {
-	storetest.TestAccounts(t, func(t *testing.T) (account.Store, account.SessionStore, account.LinkStore) {
+	storetest.TestAccounts(t, func(t *testing.T) account.Store {
 		st, err := sqlite.NewAccounts(migratedAccountDB(t))
 		check(t, err)
-		return st, st, st
+		return st
 	})
 }
 

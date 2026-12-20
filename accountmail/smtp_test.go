@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -143,5 +144,16 @@ func TestInvalidInput(t *testing.T) {
 	}
 	if err := s.Send(context.Background(), account.Message{To: "user@example.org", Subject: "Hello\r\nBcc: injected@example.org"}); err != account.ErrDelivery {
 		t.Fatal("invalid header")
+	}
+	secret := rand.Text()
+	cfg := SMTPConfig{Addr: "localhost:465", From: "sender@example.org", Username: "u", Password: secret, ImplicitTLS: true}
+	if _, err := json.Marshal(cfg); err == nil {
+		t.Fatal("SMTPConfig allowed JSON marshaling")
+	}
+	if _, err := json.Marshal(s); err == nil {
+		t.Fatal("SMTP allowed JSON marshaling")
+	}
+	if strings.Contains(cfg.LogValue().String()+s.LogValue().String(), secret) {
+		t.Fatal("LogValue leaked SMTP password")
 	}
 }

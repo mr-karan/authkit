@@ -20,13 +20,66 @@ func check(t *testing.T, err error) {
 	}
 }
 
-// TestAccounts verifies the account.Store, account.SessionStore,
-// account.LinkStore, and optional fast-path contracts. Pass a factory that
-// returns an isolated, empty set of stores for each subtest.
-func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.SessionStore, account.LinkStore)) {
+// TestSessions verifies the standalone account.SessionStore contract,
+// including expiry-only PurgeSessions without requiring a user table.
+func TestSessions(t *testing.T, open func(t *testing.T) account.SessionStore) {
+	ctx := t.Context()
+	ss := open(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	s1 := account.Session{Digest: "s1", UserID: "u-absent", Revision: 1, Expires: now.Add(time.Hour)}
+	check(t, ss.CreateSession(ctx, s1))
+	if err := ss.CreateSession(ctx, s1); !errors.Is(err, account.ErrConflict) {
+		t.Fatalf("duplicate CreateSession: %v", err)
+	}
+	got, err := ss.GetSession(ctx, "s1", now)
+	check(t, err)
+	if got.UserID != "u-absent" || got.Revision != 1 {
+		t.Fatalf("GetSession: %+v", got)
+	}
+	if _, err := ss.GetSession(ctx, "s1", now.Add(time.Hour)); !errors.Is(err, account.ErrNotFound) {
+		t.Fatalf("expired GetSession: %v", err)
+	}
+
+	// PurgeSessions is expiry-only: live sessions stay even if no user exists.
+	check(t, ss.CreateSession(ctx, account.Session{Digest: "s-exp", UserID: "u-absent", Revision: 1, Expires: now}))
+	check(t, ss.PurgeSessions(ctx, now))
+	if _, err := ss.GetSession(ctx, "s-exp", now.Add(-time.Second)); !errors.Is(err, account.ErrNotFound) {
+		t.Fatalf("expired session survived PurgeSessions: %v", err)
+	}
+	if _, err := ss.GetSession(ctx, "s1", now); err != nil {
+		t.Fatalf("live session removed by PurgeSessions: %v", err)
+	}
+
+	uid, err := ss.DeleteSession(ctx, "s1")
+	check(t, err)
+	if uid != "u-absent" {
+		t.Fatalf("DeleteSession uid %q", uid)
+	}
+	if _, err := ss.DeleteSession(ctx, "s1"); !errors.Is(err, account.ErrNotFound) {
+		t.Fatalf("second DeleteSession: %v", err)
+	}
+
+	check(t, ss.CreateSession(ctx, account.Session{Digest: "s-u1", UserID: "u1", Revision: 1, Expires: now.Add(time.Hour)}))
+	check(t, ss.DeleteUserSessions(ctx, "u1"))
+	if _, err := ss.GetSession(ctx, "s-u1", now); !errors.Is(err, account.ErrNotFound) {
+		t.Fatalf("DeleteUserSessions left session: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ss.GetSession(cancelled, "s1", now); err == nil {
+		t.Fatal("GetSession ignored cancellation")
+	}
+}
+
+// TestAccounts verifies the account.Store contract and, when implemented by
+// the returned store, account.SessionStore, account.AtomicSessionStore, and
+// account.LinkStore. Pass a factory returning an isolated, empty store per subtest.
+func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 	t.Run("users", func(t *testing.T) {
 		ctx := t.Context()
-		st, _, _ := open(t)
+		st := open(t)
 
 		alice := account.StoredUser{
 			ID: "u-alice", Username: "alice", Email: "alice@example.org",
@@ -79,19 +132,36 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			t.Fatalf("List groups: %+v %+v", list[1].Groups, list[2].Groups)
 		}
 
-		// UpdateOIDC enforces email uniqueness and clears groups when empty.
+		// UpdateOIDC enforces email uniqueness, preserves role when empty,
+		// preserves email when SetEmail is false, and clears groups when empty.
 		if _, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "alice@example.org", Role: "member"}); !errors.Is(err, account.ErrConflict) {
 			t.Fatalf("UpdateOIDC email clash: %v", err)
 		}
 		if _, err := st.UpdateOIDC(ctx, alice.ID, account.OIDCUpdate{SetEmail: true, Email: "alice@example.org", Role: "admin"}); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("UpdateOIDC on local user: %v", err)
 		}
-		rev, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam@example.org", Role: "admin"})
+		rev, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam@example.org", Role: "admin", Groups: []string{"g1"}})
 		check(t, err)
 		gotSam, err := st.GetByOIDC(ctx, sam.Issuer, sam.Subject)
 		check(t, err)
-		if rev != 1 || gotSam.Email != "sam@example.org" || gotSam.Role != "admin" || gotSam.Groups != nil {
+		if rev != 1 || gotSam.Email != "sam@example.org" || gotSam.Role != "admin" || !slices.Equal(gotSam.Groups, []string{"g1"}) {
 			t.Fatalf("after UpdateOIDC: rev=%d user=%+v", rev, gotSam)
+		}
+		// Empty Role and SetEmail: false keep email and role while clearing groups.
+		_, err = st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{})
+		check(t, err)
+		gotSam, err = st.GetByID(ctx, sam.ID)
+		check(t, err)
+		if gotSam.Email != "sam@example.org" || gotSam.Role != "admin" || gotSam.Groups != nil {
+			t.Fatalf("UpdateOIDC empty patch clobbered fields: %+v", gotSam)
+		}
+		// SetEmail: true with empty Role updates email and groups without touching role.
+		_, err = st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam2@example.org", Groups: []string{"g2"}})
+		check(t, err)
+		gotSam, err = st.GetByID(ctx, sam.ID)
+		check(t, err)
+		if gotSam.Email != "sam2@example.org" || gotSam.Role != "admin" || !slices.Equal(gotSam.Groups, []string{"g2"}) {
+			t.Fatalf("UpdateOIDC SetEmail with empty Role: %+v", gotSam)
 		}
 
 		// SetRole, BumpRevision, SetDisabled (enable requires currently disabled).
@@ -107,9 +177,6 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		check(t, err)
 		if name != "alice" {
 			t.Fatalf("Disable username %q", name)
-		}
-		if _, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam2@example.org", Role: "member", Groups: []string{"g"}}); err != nil {
-			t.Fatal(err)
 		}
 		_, err = st.SetDisabled(ctx, sam.ID, true)
 		check(t, err)
@@ -154,11 +221,21 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			t.Fatalf("second Delete: %v", err)
 		}
 		check(t, st.Create(ctx, alice))
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := st.GetByID(cancelled, alice.ID); err == nil {
+			t.Fatal("GetByID ignored cancellation")
+		}
 	})
 
 	t.Run("sessions", func(t *testing.T) {
 		ctx := t.Context()
-		st, ss, _ := open(t)
+		st := open(t)
+		ss, ok := st.(account.SessionStore)
+		if !ok {
+			t.Skip("store does not implement SessionStore")
+		}
 		now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 		check(t, st.Create(ctx, account.StoredUser{
@@ -175,14 +252,36 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			t.Fatalf("expired GetSession: %v", err)
 		}
 
+		// Expiry-only PurgeSessions keeps unexpired sessions even after BumpRevision.
+		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-exp", UserID: "u1", Revision: 1, Expires: now}))
+		_, err = st.BumpRevision(ctx, "u1")
+		check(t, err)
+		check(t, ss.PurgeSessions(ctx, now))
+		if _, err := ss.GetSession(ctx, "d-exp", now.Add(-time.Second)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("expired session survived PurgeSessions: %v", err)
+		}
+		if _, err := ss.GetSession(ctx, "d1", now); err != nil {
+			t.Fatalf("PurgeSessions removed unexpired stale-revision session: %v", err)
+		}
+
 		if atomic, ok := st.(account.AtomicSessionStore); ok {
-			s2 := account.Session{Digest: "d2", UserID: "u1", Revision: 1, Expires: now.Add(time.Hour)}
-			u, err := atomic.StartSession(ctx, s2, "d1")
+			// PurgeStaleSessions removes stale-revision session d1 while keeping live d-live.
+			check(t, ss.CreateSession(ctx, account.Session{Digest: "d-live", UserID: "u1", Revision: 2, Expires: now.Add(time.Hour)}))
+			check(t, atomic.PurgeStaleSessions(ctx, now))
+			if _, err := ss.GetSession(ctx, "d1", now); !errors.Is(err, account.ErrNotFound) {
+				t.Fatalf("PurgeStaleSessions left stale-revision session: %v", err)
+			}
+			if _, err := ss.GetSession(ctx, "d-live", now); err != nil {
+				t.Fatalf("PurgeStaleSessions removed live session: %v", err)
+			}
+
+			s2 := account.Session{Digest: "d2", UserID: "u1", Revision: 2, Expires: now.Add(time.Hour)}
+			u, err := atomic.StartSession(ctx, s2, "d-live")
 			check(t, err)
 			if u.Username != "alice" {
 				t.Fatalf("StartSession user: %+v", u)
 			}
-			if _, err := ss.GetSession(ctx, "d1", now); !errors.Is(err, account.ErrNotFound) {
+			if _, err := ss.GetSession(ctx, "d-live", now); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("replaced session survived: %v", err)
 			}
 			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d3", UserID: "u1", Revision: 99, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
@@ -196,14 +295,24 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			if _, err := atomic.AuthenticateSession(ctx, "d2", now.Add(time.Hour)); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("expired AuthenticateSession: %v", err)
 			}
-			_, err = st.BumpRevision(ctx, "u1")
+
+			// Disabled user cannot start or authenticate a session.
+			_, err = st.SetDisabled(ctx, "u1", true)
 			check(t, err)
 			if _, err := atomic.AuthenticateSession(ctx, "d2", now); !errors.Is(err, account.ErrNotFound) {
-				t.Fatalf("revoked AuthenticateSession: %v", err)
+				t.Fatalf("disabled AuthenticateSession: %v", err)
+			}
+			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d4", UserID: "u1", Revision: 3, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
+				t.Fatalf("disabled StartSession: %v", err)
+			}
+			_, err = st.SetDisabled(ctx, "u1", false)
+			check(t, err)
+			if _, err := atomic.AuthenticateSession(ctx, "d2", now); !errors.Is(err, account.ErrNotFound) {
+				t.Fatalf("revoked AuthenticateSession after re-enable: %v", err)
 			}
 		}
 
-		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-del", UserID: "u1", Revision: 1, Expires: now.Add(time.Hour)}))
+		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-del", UserID: "u1", Revision: 3, Expires: now.Add(time.Hour)}))
 		uid, err := ss.DeleteSession(ctx, "d-del")
 		check(t, err)
 		if uid != "u1" {
@@ -212,12 +321,7 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		if _, err := ss.DeleteSession(ctx, "d-del"); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("second DeleteSession: %v", err)
 		}
-		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-exp", UserID: "u1", Revision: 1, Expires: now}))
-		check(t, ss.PurgeSessions(ctx, now))
-		if _, err := ss.GetSession(ctx, "d-exp", now.Add(-time.Second)); !errors.Is(err, account.ErrNotFound) {
-			t.Fatalf("purged session still present: %v", err)
-		}
-		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-u1", UserID: "u1", Revision: 1, Expires: now.Add(time.Hour)}))
+		check(t, ss.CreateSession(ctx, account.Session{Digest: "d-u1", UserID: "u1", Revision: 3, Expires: now.Add(time.Hour)}))
 		check(t, ss.DeleteUserSessions(ctx, "u1"))
 		if _, err := ss.GetSession(ctx, "d-u1", now); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("DeleteUserSessions left session: %v", err)
@@ -226,7 +330,11 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 
 	t.Run("links", func(t *testing.T) {
 		ctx := t.Context()
-		st, _, ls := open(t)
+		st := open(t)
+		ls, ok := st.(account.LinkStore)
+		if !ok {
+			t.Skip("store does not implement LinkStore")
+		}
 		now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 		// UpsertInvite creates pending user, rotates matching invite, rejects mismatch.
@@ -238,6 +346,9 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		}
 		if _, err := st.SetRole(ctx, id, "admin"); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("SetRole on pending user: %v", err)
+		}
+		if _, err := ls.IssueReset(ctx, "bob@example.org", "rst-pending", now.Add(time.Hour), now.Add(time.Minute), now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("IssueReset on pending account: %v", err)
 		}
 		id2, err := ls.UpsertInvite(ctx, account.StoredUser{ID: "u-other", Username: "bob", Email: "bob@example.org", Role: "member", Revision: 1}, "inv-2", now.Add(2*time.Hour))
 		check(t, err)
@@ -265,7 +376,21 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			t.Fatalf("expired link accepted: %v", err)
 		}
 
-		// Concurrent RedeemLink: exactly one winner.
+		// RedeemLink refuses wrong user, wrong digest, expired link, and wrong kind.
+		if _, _, err := ls.RedeemLink(ctx, "wrong-id", "inv-2", account.LinkInvite, "pw", now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink wrong user: %v", err)
+		}
+		if _, _, err := ls.RedeemLink(ctx, id, "wrong-digest", account.LinkInvite, "pw", now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink wrong digest: %v", err)
+		}
+		if _, _, err := ls.RedeemLink(ctx, id, "inv-2", account.LinkInvite, "pw", now.Add(2*time.Hour)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink expired: %v", err)
+		}
+		if _, _, err := ls.RedeemLink(ctx, id, "inv-2", account.LinkReset, "pw", now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink reset on pending: %v", err)
+		}
+
+		// Concurrent RedeemLink: exactly one winner, and link is cleared.
 		errs := make(chan error, 4)
 		var wg sync.WaitGroup
 		for range 4 {
@@ -290,8 +415,18 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		if wins != 1 || denied != 3 {
 			t.Fatalf("concurrent RedeemLink: wins=%d denied=%d", wins, denied)
 		}
+		if _, err := ls.FindLink(ctx, "inv-2", account.LinkInvite, now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("redeemed link still findable: %v", err)
+		}
 
-		// IssueReset obeys cooldown and excludes pending/OIDC accounts.
+		// IssueReset obeys cooldown and excludes OIDC accounts.
+		check(t, st.Create(ctx, account.StoredUser{
+			ID: "u-oidc", Username: "sam", Email: "sam@example.org", Role: "member", Revision: 1,
+			Issuer: "https://idp.example", Subject: "s-1",
+		}))
+		if _, err := ls.IssueReset(ctx, "sam@example.org", "rst-oidc", now.Add(time.Hour), now.Add(time.Minute), now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("IssueReset on OIDC account: %v", err)
+		}
 		uName, err := ls.IssueReset(ctx, "bob@example.org", "rst-1", now.Add(30*time.Minute), now.Add(5*time.Minute), now)
 		check(t, err)
 		if uName != "bob" {
@@ -300,16 +435,46 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		if _, err := ls.IssueReset(ctx, "bob@example.org", "rst-2", now.Add(30*time.Minute), now.Add(5*time.Minute), now.Add(4*time.Minute)); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("cooldown ignored: %v", err)
 		}
-		check(t, ls.PurgeLinks(ctx, now.Add(30*time.Minute)))
-		if _, err := ls.FindLink(ctx, "rst-1", account.LinkReset, now); !errors.Is(err, account.ErrNotFound) {
-			t.Fatalf("purged link still present: %v", err)
+		if _, _, err := ls.RedeemLink(ctx, id, "rst-1", account.LinkInvite, "pw-bad", now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink invite on active account: %v", err)
 		}
 
-		// Cancellation respected.
-		cancelled, cancel := context.WithCancel(ctx)
-		cancel()
-		if _, err := st.GetByID(cancelled, id); err == nil {
-			t.Fatal("GetByID ignored cancellation")
+		// SetPassword (both expectRevision modes) clears a pending link.
+		uBob, err := st.GetByID(ctx, id)
+		check(t, err)
+		_, _, err = st.SetPassword(ctx, id, "pw-2", uBob.Revision)
+		check(t, err)
+		if _, err := ls.FindLink(ctx, "rst-1", account.LinkReset, now); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("SetPassword(expectRevision) left pending link: %v", err)
+		}
+		_, err = ls.IssueReset(ctx, "bob@example.org", "rst-3", now.Add(30*time.Minute), now.Add(10*time.Minute), now.Add(5*time.Minute))
+		check(t, err)
+		_, _, err = st.SetPassword(ctx, id, "pw-3", 0)
+		check(t, err)
+		if _, err := ls.FindLink(ctx, "rst-3", account.LinkReset, now.Add(5*time.Minute)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("SetPassword(0) left pending link: %v", err)
+		}
+
+		// SetDisabled(true) clears a pending link, and FindLink / RedeemLink refuse disabled accounts.
+		_, err = ls.IssueReset(ctx, "bob@example.org", "rst-4", now.Add(30*time.Minute), now.Add(15*time.Minute), now.Add(10*time.Minute))
+		check(t, err)
+		_, err = st.SetDisabled(ctx, id, true)
+		check(t, err)
+		if _, err := ls.FindLink(ctx, "rst-4", account.LinkReset, now.Add(10*time.Minute)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("SetDisabled(true) left pending link: %v", err)
+		}
+		if _, _, err := ls.RedeemLink(ctx, id, "rst-4", account.LinkReset, "pw-4", now.Add(10*time.Minute)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("RedeemLink on disabled account: %v", err)
+		}
+		_, err = st.SetDisabled(ctx, id, false)
+		check(t, err)
+
+		// PurgeLinks clears expired digests.
+		_, err = ls.IssueReset(ctx, "bob@example.org", "rst-5", now.Add(45*time.Minute), now.Add(20*time.Minute), now.Add(15*time.Minute))
+		check(t, err)
+		check(t, ls.PurgeLinks(ctx, now.Add(45*time.Minute)))
+		if _, err := ls.FindLink(ctx, "rst-5", account.LinkReset, now.Add(15*time.Minute)); !errors.Is(err, account.ErrNotFound) {
+			t.Fatalf("purged link still present: %v", err)
 		}
 	})
 }

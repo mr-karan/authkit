@@ -132,6 +132,30 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestCustomMinPasswordLengthMessage(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
+	check(t, err)
+	t.Cleanup(func() { db.Close() })
+	for _, step := range sqlite.AccountMigrations {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	st, err := sqlite.NewAccounts(db)
+	check(t, err)
+	s, err := account.New(account.Config{
+		Store: st, Origin: "https://app.example", CookieName: "app",
+		Passwords: true, MinPasswordLength: 10,
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	err = accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org", "--password-stdin", "alice"}, strings.NewReader("short\n"), io.Discard)
+	if !errors.Is(err, account.ErrPassword) || !strings.Contains(err.Error(), "at least 10 characters") {
+		t.Fatalf("got %v, want ErrPassword mentioning 10 characters", err)
+	}
+}
+
 func TestUsage(t *testing.T) {
 	s := service(t)
 	secret := rand.Text()

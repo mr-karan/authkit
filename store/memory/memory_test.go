@@ -10,9 +10,14 @@ import (
 )
 
 func TestAccountsConformance(t *testing.T) {
-	storetest.TestAccounts(t, func(t *testing.T) (account.Store, account.SessionStore, account.LinkStore) {
-		a := memory.NewAccounts()
-		return a, a, a
+	storetest.TestAccounts(t, func(t *testing.T) account.Store {
+		return memory.NewAccounts()
+	})
+}
+
+func TestSessionsConformance(t *testing.T) {
+	storetest.TestSessions(t, func(t *testing.T) account.SessionStore {
+		return memory.NewSessions()
 	})
 }
 

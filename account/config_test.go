@@ -247,3 +247,119 @@ func TestSignInRace(t *testing.T) {
 		t.Fatal("refused sign-in set a cookie")
 	}
 }
+
+type roleRaceStore struct {
+	*stubStore
+	onGetByOIDC func(ctx context.Context, id string)
+}
+
+func (r *roleRaceStore) GetByOIDC(ctx context.Context, issuer, subject string) (StoredUser, error) {
+	u, err := r.stubStore.GetByOIDC(ctx, issuer, subject)
+	if err == nil && r.onGetByOIDC != nil {
+		r.onGetByOIDC(ctx, u.ID)
+	}
+	return u, err
+}
+
+func (r *roleRaceStore) AuthenticateSession(ctx context.Context, digest string, now time.Time) (StoredUser, error) {
+	sess, err := r.GetSession(ctx, digest, now)
+	if err != nil {
+		return StoredUser{}, err
+	}
+	u, err := r.GetByID(ctx, sess.UserID)
+	if err != nil || u.Disabled || u.Revision != sess.Revision {
+		return StoredUser{}, ErrNotFound
+	}
+	return u, nil
+}
+
+func (r *roleRaceStore) StartSession(ctx context.Context, s Session, replaceDigest string) (StoredUser, error) {
+	u, err := r.GetByID(ctx, s.UserID)
+	if err != nil || u.Disabled || u.Revision != s.Revision {
+		return StoredUser{}, ErrNotFound
+	}
+	if err := r.CreateSession(ctx, s); err != nil {
+		return StoredUser{}, err
+	}
+	if replaceDigest != "" && replaceDigest != s.Digest {
+		_, _ = r.DeleteSession(ctx, replaceDigest)
+	}
+	return u, nil
+}
+
+func (r *roleRaceStore) PurgeStaleSessions(ctx context.Context, now time.Time) error {
+	return r.PurgeSessions(ctx, now)
+}
+
+func TestOIDCPreservesConcurrentRoleChange(t *testing.T) {
+	const origin = "https://app.example"
+	roles := map[string][]string{"admin": {"all"}, "member": {"view"}}
+	id := login.Identity{Issuer: "https://idp.example", Subject: "s-1"}
+
+	for _, tc := range []struct {
+		name string
+		run  func(*Service, *httptest.ResponseRecorder) error
+	}{
+		{
+			name: "SignInOIDC",
+			run: func(s *Service, w *httptest.ResponseRecorder) error {
+				return s.SignInOIDC(w, httptest.NewRequest("GET", origin+"/", nil), id)
+			},
+		},
+		{
+			name: "AdmitOIDCEmptyRole",
+			run: func(s *Service, w *httptest.ResponseRecorder) error {
+				hook := s.AdmitOIDC(func(context.Context, login.Identity) (Admission, error) {
+					return Admission{Email: "bob@example.org", Groups: []string{"ops"}}, nil
+				})
+				return hook(w, httptest.NewRequest("GET", origin+"/", nil), id)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := &roleRaceStore{stubStore: newStub()}
+			s, err := New(Config{Store: st, Origin: origin, CookieName: "test", Roles: roles})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ProvisionOIDC(ctx, "bob", "bob@example.org", "admin", id.ExternalID()); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate an admin demoting bob between GetByOIDC and UpdateOIDC.
+			st.onGetByOIDC = func(ctx context.Context, uid string) {
+				if _, err := st.SetRole(ctx, uid, "member"); err != nil {
+					t.Error(err)
+				}
+			}
+			w := httptest.NewRecorder()
+			if err := tc.run(s, w); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("GET", origin+"/", nil)
+			req.AddCookie(w.Result().Cookies()[0])
+			u, err := s.Authenticate(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.Role != "member" {
+				t.Fatalf("concurrent role change lost: got %q, want member", u.Role)
+			}
+		})
+	}
+}
+
+func TestSameStoreKeepsAtomicFastPath(t *testing.T) {
+	const origin = "https://app.example"
+	st := &roleRaceStore{stubStore: newStub()}
+	s, err := New(Config{
+		Store: st, Sessions: st, Origin: origin, CookieName: "test",
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.atomic == nil {
+		t.Fatal("passing identical Store and Sessions disabled AtomicSessionStore")
+	}
+}

@@ -22,7 +22,7 @@ import (
 )
 
 func TestAccountsConformance(t *testing.T) {
-	storetest.TestAccounts(t, func(t *testing.T) (account.Store, account.SessionStore, account.LinkStore) {
+	storetest.TestAccounts(t, func(t *testing.T) account.Store {
 		db, _ := openIsolatedSchema(t)
 		for _, step := range postgres.AccountMigrations {
 			_, err := db.Exec(step)
@@ -30,7 +30,7 @@ func TestAccountsConformance(t *testing.T) {
 		}
 		st, err := postgres.NewAccounts(db)
 		check(t, err)
-		return st, st, st
+		return st
 	})
 }
 

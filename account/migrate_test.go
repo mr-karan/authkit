@@ -297,3 +297,77 @@ func TestSQLiteFreshInstallWithForeignKeys(t *testing.T) {
 		t.Fatal("foreign key not enforced after the rebuild")
 	}
 }
+
+// sqliteDB opens a database file, with foreign keys on when fk is set.
+func sqliteDB(t *testing.T, fk bool) *sql.DB {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "app.db") + "?_pragma=busy_timeout(5000)"
+	if fk {
+		dsn += "&_pragma=foreign_keys(1)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	check(t, err)
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// refuses applies step 2 in one transaction and wants an error naming the cause.
+func refuses(t *testing.T, db *sql.DB, cause string) {
+	t.Helper()
+	tx, err := db.Begin()
+	check(t, err)
+	defer tx.Rollback()
+	if _, err := tx.Exec(SQLiteMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+		t.Fatalf("got %v, want %q", err, cause)
+	}
+}
+
+// Step 2 refuses a second run, which would clear every groups snapshot, and
+// refuses to rebuild a table with columns it does not know, which it would
+// drop. Either way nothing changes.
+func TestSQLiteStepTwoRefusesUnknownShapes(t *testing.T) {
+	t.Run("rerun", func(t *testing.T) {
+		for _, fk := range []bool{false, true} {
+			db := sqliteDB(t, fk)
+			appTable(t, db, "ON DELETE CASCADE")
+			check(t, apply(t, db, false, SQLiteMigrations[1]))
+			_, err := db.Exec(`INSERT INTO authkit_users (id,username,role,issuer,subject,oidc_groups)
+				VALUES ('u2','sam','member','https://idp.example','s-2','["ops"]')`)
+			check(t, err)
+			if fk {
+				refuses(t, db, "step 2 already applied")
+			} else if err := apply(t, db, false, SQLiteMigrations[1]); err == nil || !strings.Contains(err.Error(), "step 2 already applied") {
+				t.Fatalf("rerun: %v", err)
+			}
+			var groups sql.NullString
+			check(t, db.QueryRow(`SELECT oidc_groups FROM authkit_users WHERE id='u2'`).Scan(&groups))
+			if groups.String != `["ops"]` {
+				t.Fatalf("rerun changed groups to %v", groups)
+			}
+		}
+	})
+	t.Run("app column", func(t *testing.T) {
+		for _, column := range []string{"nickname TEXT", "label TEXT GENERATED ALWAYS AS (username || '!') VIRTUAL"} {
+			for _, populated := range []bool{false, true} {
+				db := sqliteDB(t, false)
+				_, err := db.Exec(SQLiteMigrations[0])
+				check(t, err)
+				_, err = db.Exec(`ALTER TABLE authkit_users ADD COLUMN ` + column)
+				check(t, err)
+				if populated {
+					_, err = db.Exec(`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','a@example.org','admin','h')`)
+					check(t, err)
+				}
+				const cause = "authkit_users has columns this step would drop"
+				if err := apply(t, db, false, SQLiteMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+					t.Fatalf("%s: got %v, want %q", column, err, cause)
+				}
+				var kept int
+				check(t, db.QueryRow(`SELECT COUNT(*) FROM pragma_table_xinfo('authkit_users') WHERE name IN ('nickname','label')`).Scan(&kept))
+				if kept != 1 {
+					t.Fatalf("%s: refused step dropped the column", column)
+				}
+			}
+		}
+	})
+}

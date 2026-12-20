@@ -4,16 +4,16 @@
 
 ## Before enabling login
 
-- **Choose the right schema.** The [account schema](../../account/migrations) assumes one app, unique usernames, unique email addresses where present, one global role and one login method per account. If those assumptions do not fit, keep your account store and use [the protocol packages](../integration.md). Authkit does not import existing users, password hashes or active sessions.
+- **Choose the right schema.** The [SQLite](../../store/sqlite/migrations/account) and [PostgreSQL](../../store/postgres/migrations/account) account schemas assume one app, unique usernames, unique email addresses where present, one global role and one login method per account. If those assumptions do not fit, implement `account.Store` or keep your account store and use [the protocol packages](../integration.md). Authkit does not import existing users, password hashes or active sessions.
 - **Apply migrations in order.** See [apply migrations](#apply-migrations).
 - **Register the browser origin.** Use the canonical lower-case HTTPS origin without a default port, path or trailing slash. Serve built-in forms under `/auth/` on that host. Enforce the public host at your proxy. Give every app its own cookie name. Local development permits HTTP on 127.0.0.1, localhost or [::1] with `Development: true`, the same hosts as the OIDC loopback option.
 - **Preserve browser headers.** The account handlers use Go's cross-origin protection and require one exact `Origin` on unsafe methods. Missing, null and foreign origins are denied. Keep GET, HEAD and OPTIONS free of application mutations. Keep the forms' `same-origin` referrer policy. The [Fetch standard](https://fetch.spec.whatwg.org/#append-a-request-origin-header) describes how a stricter no-referrer policy can suppress the origin on a form POST.
 - **Protect secrets.** Disable request-body, cookie, SQL parameter, reset URL and mail-body logging in proxies, tracing and error reports. Keep SMTP credentials in your secret store. Use trusted configuration for issuer, callback, public origin and SMTP destination.
-- **Plan capacity.** Use the primary database, synchronized clocks and one role configuration across replicas. Include a bounded busy timeout on SQLite connections. For OIDC, install the separate [attempt schema](../storage.md) when using an SQL attempt store. Keep sign-in endpoints rate-limited. Use `ReadDB` when a single-writer pool would delay session checks.
+- **Plan capacity.** Use the primary database, synchronized clocks and one role configuration across replicas. Include a bounded busy timeout on SQLite connections. For OIDC, install the separate [attempt schema](../storage.md) when using an SQL attempt store. Keep sign-in endpoints rate-limited. Pass `sqlite.WithReadDB` when a single-writer pool would delay session checks.
 
 ## Apply migrations
 
-`account.SQLiteMigrations` and `account.PostgresMigrations` list the schema steps for each engine. Apply each step once, in order, inside one transaction that also records the count. An upgrade applies the steps past that count. Released steps never change. Each file in [account/migrations](../../account/migrations) explains its step in its header.
+`sqlite.AccountMigrations` and `postgres.AccountMigrations` list the schema steps for each engine. Apply each step once, in order, inside one transaction that also records the count. An upgrade applies the steps past that count. Released steps never change. Each file in [store/sqlite/migrations/account](../../store/sqlite/migrations/account) and [store/postgres/migrations/account](../../store/postgres/migrations/account) explains its step in its header.
 
 Step 2 makes email optional for OIDC accounts and adds the groups snapshot. It keeps accounts, passwords, links, sessions and application rows that reference `authkit_users(id)`.
 
@@ -46,7 +46,7 @@ run := func(queries ...string) error {
     }
     return nil
 }
-if err := run(dropObjects, account.SQLiteMigrations[1]); err != nil {
+if err := run(dropObjects, sqlite.AccountMigrations[1]); err != nil {
     return err
 }
 var broken int
@@ -96,8 +96,8 @@ go test -race -count=1 -v ./account ./accountmail
 go test -race -count=1 ./...
 ```
 
-[Account tests](../../account) exercise migrations, invitations, recovery, simultaneous redemption, administrator-set passwords, logout, session revocation, OIDC admission and subject binding, custom pages, return paths, origin checks, audit events, authorization and failure handling. [Mail tests](../../accountmail/smtp_test.go) use a local TLS listener. The PostgreSQL lifecycle subtest runs when `AUTHKIT_TEST_POSTGRES` points at a disposable database. [CI](../../.github/workflows/test.yml) runs both SQL engines. No real email account or provider credentials are required.
+[Account tests](../../account), [store conformance tests](../../store/storetest), and [SQL store tests](../../store/sqlite) exercise migrations, invitations, recovery, simultaneous redemption, administrator-set passwords, logout, session revocation, OIDC admission and subject binding, split stores, custom hashers/limiters/pages, return paths, origin checks, audit events, authorization and failure handling. [Mail tests](../../accountmail/smtp_test.go) use a local TLS listener. The PostgreSQL suites under [store/postgres](../../store/postgres) run when `AUTHKIT_TEST_POSTGRES` points at a disposable database. [CI](../../.github/workflows/test.yml) runs both SQL engines. No real email account or provider credentials are required.
 
 ## Limits of the built-in service
 
-The `account` service models one global role per account in its own schema. Per-team, per-tenant and multi-role permission models are permanently out of scope for `account`, as are public self-registration, MFA, passkeys, refresh tokens, bearer token issuance and persistent mail retries. Applications that need per-team roles, custom session stores or their own SQLite/PostgreSQL schema should compose `login`, `loginhttp` and `attempt` directly — that is the intended composition. For stronger authentication requirements, use an appropriate upstream provider and configure its assurance policy.
+The `account` service models one global role per account. Per-team, per-tenant and multi-role permission models are permanently out of scope for `account`, as are public self-registration, MFA, passkeys, refresh tokens, bearer token issuance and persistent mail retries. Applications that need per-team roles or their own database schema should compose `login`, `loginhttp` and a `store/*` attempt backend directly — that is the intended composition. For stronger authentication requirements, use an appropriate upstream provider and configure its assurance policy.

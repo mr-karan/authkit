@@ -52,7 +52,7 @@ For a custom route, `accounts.Authenticate(r)` reads the current user without in
 
 `User` carries `ID`, `Username`, `Email`, `Role` and, for OIDC accounts, `Issuer`, `Subject` and `Groups`. An OIDC account may have no email. `Groups` is the snapshot from the last sign-in through `AdmitOIDC`.
 
-Session checks read from the primary by default. If a single-writer SQLite pool would make them wait behind writes, set `Config.ReadDB` to a read-only pool on the same file. It also serves `LookupID` and `List`. Never point it at an asynchronous replica: a revoked session would stay valid until the replica catches up.
+Session checks read from the primary by default. If a single-writer SQLite pool would make them wait behind writes, pass `sqlite.WithReadDB(readDB)` to `sqlite.NewAccounts` (or `postgres.WithReadDB(readDB)` for synchronous PostgreSQL reads). It also serves `LookupID` and `List`. Never point it at an asynchronous replica: a revoked session would stay valid until the replica catches up.
 
 ## Change access and revoke credentials
 

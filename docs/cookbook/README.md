@@ -26,7 +26,7 @@ Open the invitation in the private mail directory printed at startup. Set a pass
 
 ## Mount the account service
 
-First add the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [account/migrations](../../account/migrations) for review. On SQLite, step 2 rebuilds `authkit_users`. If it already has rows, apply step 2 with foreign keys off, and in every case drop and recreate your views, triggers and indexes that name it in the same transaction, as [the operations guide](operations.md#apply-migrations) describes. A fresh install without such objects needs nothing special. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` on the primary. Your program owns the database and driver.
+First add the steps in `sqlite.AccountMigrations` or `postgres.AccountMigrations` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [store/sqlite/migrations/account](../../store/sqlite/migrations/account) and [store/postgres/migrations/account](../../store/postgres/migrations/account) for review. On SQLite, step 2 rebuilds `authkit_users`. If it already has rows, apply step 2 with foreign keys off, and in every case drop and recreate your views, triggers and indexes that name it in the same transaction, as [the operations guide](operations.md#apply-migrations) describes. A fresh install without such objects needs nothing special. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass a migrated `*sql.DB` to `sqlite.NewAccounts` or `postgres.NewAccounts`. Your program owns the database and driver.
 
 This setup enables passwords and accepts an optional mail transport, so tests can supply an inbox and deployments can use [SMTP](passwords.md#connect-an-smtp-relay).
 
@@ -38,12 +38,17 @@ import (
     "net/http"
 
     "github.com/mr-karan/authkit/account"
+    "github.com/mr-karan/authkit/store/sqlite"
 )
 
 func Mount(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
     reports http.Handler, onError func(error)) (*account.Service, error) {
+    store, err := sqlite.NewAccounts(db)
+    if err != nil {
+        return nil, err
+    }
     accounts, err := account.New(account.Config{
-        DB: db, Origin: "https://reports.example.org", CookieName: "reports",
+        Store: store, Origin: "https://reports.example.org", CookieName: "reports",
         Passwords: true, Mailer: mail, OnError: onError,
         Roles: map[string][]string{
             "viewer": {"reports.read"},
@@ -161,8 +166,9 @@ To keep pre-provisioning only, pass `accounts.SignInOIDC` instead. It admits exa
 This recipe offers both methods on one branded login page, returns people to the page they asked for, sends a signed-out browser to that page, guards your own forms and records an audit trail. Combine it with the `admit` hook above.
 
 ```go
+store, err := sqlite.NewAccounts(db, sqlite.WithReadDB(readDB))
 accounts, err := account.New(account.Config{
-    DB: db, ReadDB: readDB,
+    Store: store,
     Origin: "https://reports.example.org", CookieName: "reports",
     Passwords: true, SessionLifetime: 12 * time.Hour,
     ReturnPrefix: "/", Fallback: "/reports", AfterLogout: "/signed-out",

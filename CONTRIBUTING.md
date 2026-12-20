@@ -21,7 +21,7 @@ The format and tidy checks should print no changes. Tests use local TLS servers,
 Set `AUTHKIT_TEST_POSTGRES` to a **disposable test database**. The test user needs permission to create schemas. Each SQL suite creates a randomly named schema and drops it during cleanup. The attempt tests use two independent connection pools. Never point the suite at application data.
 
 ```sh
-go test -race -count=1 -v -run 'TestStores|TestLifecycle' ./attempt ./account
+go test -race -count=1 -v ./store/memory ./store/sqlite ./store/postgres
 ```
 
 Without the variable, the PostgreSQL subtests skip. [CI](.github/workflows/test.yml) supplies a temporary PostgreSQL service on both supported Go versions.

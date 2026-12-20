@@ -21,6 +21,6 @@ Use synthetic data. Every message goes into the same local directory. Treat thos
 
 Register a public client with S256 PKCE and callback `http://127.0.0.1:8090/callback`. Set `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_DOMAIN` before launching. The example admits a person whose verified email address is in `OIDC_DOMAIN`. Their first sign-in creates a member account named after the address's local part. Select **Use SSO** and check **View reports**.
 
-The app starts with local login alone when `OIDC_ISSUER` is unset. Setting it enables real provider discovery. [The automated integration test](../../account/flow_test.go) uses an isolated TLS provider instead.
+The app starts with local login alone when `OIDC_ISSUER` is unset. Setting it enables real provider discovery. [The automated integration tests](../../account/flow_test.go) and [SQLite tests](../../store/sqlite/sqlite_test.go) use isolated fixtures instead.
 
 Use the [cookbook](../../docs/cookbook) to switch to HTTPS, a persistent database and a real relay. Keep the local mailbox and automatic bootstrap confined to this demo.

@@ -6,7 +6,8 @@ Authkit supports OIDC and optional SQL-backed accounts for Go web apps. Read the
 
 - Put protocol and claim checks in `login`. Use go-oidc and x/oauth2. Keep signing, JWT parsing and PKCE primitives upstream.
 - Put HTTP translation in `loginhttp`. Handlers must call the same Begin and Finish methods as a custom integration. Preserve raw query bytes and duplicate cookie names.
-- Put pending login stores in `attempt`. Keep the store interface and record types in `login` so the dependency points one way. Keep SQL drivers out of the core.
+- Put pending login stores in `store/memory`, `store/sqlite`, and `store/postgres`. Keep the `AttemptStore` interface and record types in `login` so the dependency points one way. Keep SQL drivers and `database/sql` out of `login` and `account`.
+- Put rate-limit interfaces and the in-memory default in `ratelimit` (stdlib only).
 - Keep the OIDC packages independent. They return a verified identity. The application can select the optional account service or provide its own admission and session code. Avoid application imports, vendor-specific account models and framework dependencies in the core.
 - Put synthetic TLS issuer behavior in `logintest`. Production packages must never import test helpers or example dependencies.
 - Keep OAuth consent, issuance, refresh and revocation outside the browser flow. See [CLI and API access](docs/cli.md).
@@ -18,7 +19,7 @@ Authkit supports OIDC and optional SQL-backed accounts for Go web apps. Read the
 - Bind OIDC accounts to the exact issuer and subject, whether pre-provisioned or created through the application's admission hook. The application decides admission and role. The account service stores the decision and never derives a role itself. Email equality never links credentials. A reset cannot create a password for an OIDC or pending account.
 - Verify link digest, purpose, lifecycle state and expiry in the same conditional write that consumes the link. Password changes invalidate sessions in that write. Retain tests for concurrent redemption on both SQL engines.
 - Keep tokens out of queries, logs, errors and audit events. Preserve generic recovery responses, bounded hashing and queue limits, same-origin form checks and mandatory TLS for mail.
-- Append schema changes as a new numbered file in both `account/migrations/sqlite` and `account/migrations/postgres`. Never edit a released step. Keep application foreign keys and rows intact on both engines.
+- Append schema changes as a new numbered file in both `store/sqlite/migrations/account` and `store/postgres/migrations/account` (or `migrations/attempt`). Never edit a released step. Keep application foreign keys and rows intact on both engines.
 - Update the [demo](examples/accounts) and [operations guide](docs/cookbook/operations.md) when the defaults, tables or public HTTP contract change.
 
 ## Design a helper from a caller's problem

@@ -23,7 +23,7 @@ Each discovery and each callback's provider work has a default 10-second timeout
 | `ReturnPrefix` and `Fallback` | Local path boundary and safe default. Use `/` for both to allow any clean local path. |
 | `SigningAlgorithms` | Defaults to RS256. Allowed choices are provider-supported RS256 and ES256. |
 | `TrustedAudiences` | Extra audiences permitted alongside the required client ID. Multiple audiences require a matching authorized party (`azp`). |
-| `TokenClaims` | Extra signed ID token fields to expose, for example `[]string{"hd", "groups"}`. Request any corresponding scopes as well. |
+| `TokenClaims` | Extra signed ID token fields to expose, for example `[]string{"hd", "groups"}`. Use `login.TokenClaim[T](id, name)` for typed JSON decoding. |
 | `UserInfoClaims` | Extra UserInfo fields to expose when missing from the ID token, for example `[]string{"groups"}`. Cannot include reserved fields (`iss`, `sub`, `email`, `email_verified`, `_claim_names`, `_claim_sources`). |
 
 Discovery, token, key and optional UserInfo requests use a bounded HTTP transport. Redirects are refused and responses are limited to 1 MiB. `Config.Transport` accepts an application-owned, concurrency-safe transport, for example one with private CA roots. Signing keys load on demand. An upstream cache hit can succeed during a key endpoint outage.
@@ -42,7 +42,7 @@ Begin reads the optional `next` query field. On success it sets a cookie and sen
 
 ### Limit sign-in starts
 
-Each start writes a pending attempt. `loginhttp.New(client).WithStartLimit(perSecond, burst)` returns a `Web` whose `Begin` and start handler share one token bucket per process, across clients and providers. Over the limit, `Begin` returns a `*login.Failure` with `Kind: login.Limited` and `Reason: "rate_limited"` and writes nothing. The start handler also sets `Retry-After` before calling `failed`. The bucket caps load on the attempt store and provider, not abuse: one client can spend it and delay everyone. Pair it with a per-IP limit at the edge.
+Each start writes a pending attempt. `loginhttp.New(client).WithStartLimit(perSecond, burst)` returns a `Web` whose `Begin` and start handler share one token bucket per process, across clients and providers. For a shared or custom backend, pass any [`ratelimit.Limiter`](../ratelimit/ratelimit.go) via `WithRateLimiter(limiter, limit, window)`; limiter errors fail closed with `login.Unavailable` and `Reason: "rate_limit_unavailable"`. Use `WithClock` to inject a test clock. Over the limit, `Begin` returns a `*login.Failure` with `Kind: login.Limited` and `Reason: "rate_limited"` and writes nothing. The start handler also sets `Retry-After` before calling `failed`. Pair start limits with a per-IP limit at the edge.
 
 ```go
 result, err := web.Finish(w, r, "work")

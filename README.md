@@ -17,11 +17,11 @@ Use OpenID Connect with your own user store and sessions, or start with built-in
 
 | What you need | Packages | How it works |
 | --- | --- | --- |
-| **Independent OIDC** | [`login`](login), [`loginhttp`](loginhttp), [`attempt`](attempt) | Keep your existing users, sessions and permissions. Authkit verifies the browser callback and returns a verified identity to your code. |
-| **SQL-backed accounts** | [`account`](account), [`accountcli`](accountcli), [`accountmail`](accountmail) | Use SQLite or PostgreSQL for accounts, Argon2id password hashes, browser sessions and app-wide roles. Set passwords from your app's command line, or plug in a mailer for invitations and recovery. |
+| **Independent OIDC** | [`login`](login), [`loginhttp`](loginhttp), [`store`](store) | Keep your existing users, sessions and permissions. Authkit verifies the browser callback and returns a verified identity to your code. |
+| **Pluggable accounts** | [`account`](account), [`accountcli`](accountcli), [`accountmail`](accountmail), [`store`](store) | Snap together account, session, link, hasher and rate-limiter backends (built-in `store/sqlite`, `store/postgres`, `store/memory`, or custom). Set passwords from your CLI, or plug in a mailer for invitations and recovery. |
 | **Both login methods** | [`loginhttp`](loginhttp), [`account`](account) | [Put password and OIDC accounts in one store](docs/cookbook/README.md#password-and-oidc-on-one-account-store) with shared sessions and permission checks. Your app decides who an OIDC identity may sign in as. Each account uses one login method. |
 
-The OIDC packages never import `account`, `accountmail`, SQL drivers or session managers.
+The OIDC packages never import `account`, `accountmail`, SQL drivers or session managers. `account` never imports `database/sql` or SQL drivers.
 
 ## Quickstart
 
@@ -46,7 +46,7 @@ The [browser test](examples/web/main_test.go) starts a loopback TLS issuer with 
 ## Add OIDC to an existing server
 
 ```sh
-go get github.com/mr-karan/authkit/loginhttp@latest github.com/mr-karan/authkit/attempt@latest
+go get github.com/mr-karan/authkit/loginhttp@latest github.com/mr-karan/authkit/store/memory@latest
 ```
 
 The following function mounts a public client on a standard `http.ServeMux`. Register the exact callback URL with your provider. For a confidential client, use `login.ClientSecretBasic(secret)` or `login.ClientSecretPost(secret)` as required by the provider.
@@ -58,14 +58,14 @@ import (
     "context"
     "net/http"
 
-    "github.com/mr-karan/authkit/attempt"
     "github.com/mr-karan/authkit/login"
     "github.com/mr-karan/authkit/loginhttp"
+    "github.com/mr-karan/authkit/store/memory"
 )
 
 func Mount(ctx context.Context, mux *http.ServeMux, issuer, clientID string,
     signIn loginhttp.SignIn, failed loginhttp.Failed) error {
-    store, err := attempt.NewMemory(1000)
+    store, err := memory.NewAttempts(1000)
     if err != nil {
         return err
     }
@@ -107,13 +107,13 @@ Both handlers use `net/http`. To integrate with existing routes, custom error pa
 > [!IMPORTANT]
 > A successful callback proves who signed in. Your app still decides whether that person can sign in and what they can do. Key accounts by issuer and subject with `id.ExternalID()`. Email addresses can change.
 
-## Add the optional SQL account service
+## Add the pluggable account service
 
 ```sh
-go get github.com/mr-karan/authkit/account@latest
+go get github.com/mr-karan/authkit/account@latest github.com/mr-karan/authkit/store/sqlite@latest
 ```
 
-Apply the steps in `account.SQLiteMigrations` or `account.PostgresMigrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations), with instructions in each step's header. On SQLite, step 2 rebuilds `authkit_users`: an existing populated table needs foreign keys off, and app views, triggers and indexes that name it are dropped and recreated in the same transaction. See [applying migrations](docs/cookbook/operations.md#apply-migrations). The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
+Apply the steps in `sqlite.AccountMigrations` or `postgres.AccountMigrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [store/sqlite/migrations](store/sqlite/migrations) and [store/postgres/migrations](store/postgres/migrations), with instructions in each step's header. On SQLite, step 2 rebuilds `authkit_users`: an existing populated table needs foreign keys off, and app views, triggers and indexes that name it are dropped and recreated in the same transaction. See [applying migrations](docs/cookbook/operations.md#apply-migrations). The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
 
 ```go
 package web
@@ -123,12 +123,17 @@ import (
     "net/http"
 
     "github.com/mr-karan/authkit/account"
+    "github.com/mr-karan/authkit/store/sqlite"
 )
 
 func MountAccounts(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
     reports http.Handler, onError func(error)) (*account.Service, error) {
+    store, err := sqlite.NewAccounts(db)
+    if err != nil {
+        return nil, err
+    }
     accounts, err := account.New(account.Config{
-        DB:         db,
+        Store:      store,
         Origin:     "https://reports.example.org",
         CookieName: "reports",
         Passwords:  true,
@@ -160,12 +165,16 @@ To add OIDC, pass `accounts.AdmitOIDC(admit)` as the `signIn` argument to `Mount
 
 | Package | Use it for |
 | --- | --- |
-| [`account`](account) | Optional local and OIDC accounts, invites, password resets, browser sessions, app-wide roles and audit events. |
+| [`account`](account) | Pluggable local and OIDC accounts, invites, password resets, browser sessions, app-wide roles, Argon2id hasher and audit events. |
 | [`accountcli`](accountcli) | Account administration commands (`add`, `passwd`, `role`, `disable`, `list` and more) to mount as a subcommand of your app. |
-| [`accountmail`](accountmail) | Plain-text account email delivery over mandatory TLS SMTP. |
-| [`login`](login) | Provider configuration, OIDC authorization code flow, verified claims and failure classification. |
-| [`loginhttp`](loginhttp) | Standard `net/http` handlers and direct `Begin` and `Finish` integration. |
-| [`attempt`](attempt) | One-time pending OIDC attempt stores backed by memory, SQLite or PostgreSQL. |
+| [`accountmail`](accountmail) | Plain-text account email delivery over mandatory TLS SMTP configured via `SMTPConfig`. |
+| [`login`](login) | Provider configuration, OIDC authorization code flow, verified claims, generic `Claim`/`TokenClaim` helpers and failure classification. |
+| [`loginhttp`](loginhttp) | Standard `net/http` handlers, pluggable start rate limiting and direct `Begin` and `Finish` integration. |
+| [`ratelimit`](ratelimit) | Small `Limiter` interface and in-memory fixed-window default. |
+| [`store/memory`](store/memory) | Zero-dependency in-memory account, session, link and OIDC attempt stores. |
+| [`store/sqlite`](store/sqlite) | SQLite 3.35+ account, session, link and OIDC attempt stores with embedded migrations. |
+| [`store/postgres`](store/postgres) | PostgreSQL account, session, link and OIDC attempt stores with embedded migrations. |
+| [`store/storetest`](store/storetest) | Reusable conformance test suites for account and attempt stores. |
 | [`logintest`](logintest) | Loopback TLS identity provider for integration tests with PKCE, UserInfo and key rotation. |
 
 The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) and [x/oauth2](https://pkg.go.dev/golang.org/x/oauth2). The runtime packages use standard `net/http` and leave SQL driver selection to the application.
@@ -175,11 +184,11 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 - **Per-app browser authentication.** Authkit verifies OIDC callbacks and optionally manages local accounts, browser sessions and global roles for one application database.
 - **Application-owned authorization.** Resource ownership, workspace or tenant membership, account linking policies and last-admin safeguards belong in your app. For OIDC accounts, your app decides who is admitted and which role a provider's email or groups grant. Authkit stores that decision and the groups snapshot, and never assigns a role on its own. See [protecting a report after sign-in](docs/application-access.md).
 - **No OAuth server, bearer middleware or RP-initiated logout.** Authkit never retains or exposes upstream ID or access tokens. CLI and API token issuance belong in your application (see [CLI and API access](docs/cli.md)). RP-initiated IdP logout (including `id_token_hint`, front-channel and back-channel logout) is permanently out of scope; applications destroy their own local session on logout.
-- **Built-in account boundaries.** The optional `account` service manages one global role per account in its own schema. Per-team, per-tenant and multi-role models, public self-registration, MFA, passkeys, multiple external identities per account and durable mail retries are permanently out of scope for `account`. Applications with per-team roles or their own database schema should compose [`login`](login), [`loginhttp`](loginhttp) and [`attempt`](attempt) directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
+- **Built-in account boundaries.** The optional `account` service manages one global role per account. Per-team, per-tenant and multi-role models, public self-registration, MFA, passkeys, multiple external identities per account and durable mail retries are permanently out of scope for `account`. Applications with per-team roles or their own database schema should compose [`login`](login), [`loginhttp`](loginhttp) and a [`store`](store) attempt backend directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
 
 ## Before deploying
 
-- **Pick durable storage for multiple replicas.** One process can use `attempt.NewMemory` if losing unfinished OIDC logins on restart is acceptable. Multiple replicas need a shared [SQL attempt store](docs/storage.md). Authkit never applies migrations.
+- **Pick durable storage for multiple replicas.** One process can use `memory.NewAttempts` if losing unfinished OIDC logins on restart is acceptable. Multiple replicas need a shared [SQL attempt store](docs/storage.md). Authkit never applies migrations.
 - **Lock down origin, TLS and headers.** Serve over HTTPS, enforce the public host at the edge, use a distinct cookie prefix or cookie name per app and preserve the browser `Origin` header on unsafe methods.
 - **Rate-limit and clean up.** `loginhttp`'s `WithStartLimit` caps the total rate of OIDC starts per process. It limits load, not abuse: pair it with a per-IP limit at the edge. Schedule `store.Purge` for SQL attempt stores and `accounts.Purge` for the account service.
 - **Keep secrets out of telemetry.** Exclude callback queries, cookies, request bodies, reset URLs and mail bodies from logs, traces and error reports.
@@ -194,7 +203,8 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 | [Sessions and permissions](docs/cookbook/access.md) | Route guards, resource ownership queries, cookie rules and revocation. |
 | [Account operations](docs/cookbook/operations.md) | Rate limits, monitoring, rollout, rollback and service boundaries. |
 | [OIDC integration](docs/integration.md) | Provider settings, custom handlers, claim provenance, errors and deployment. |
-| [Pending login storage](docs/storage.md) | Memory, SQLite and PostgreSQL attempt stores and custom store contracts. |
+| [Pending login storage](docs/storage.md) | Memory, SQLite and PostgreSQL stores, migrations and custom store contracts. |
+| [Modular architecture](docs/modular-architecture.md) | Audit of hardcoded seams, interfaces, package layout and v0.4.0 upgrade notes. |
 | [Testing](docs/testing.md) | Exercising callbacks, replay protection and key rotation with `logintest`. |
 | [Application access](docs/application-access.md) and [CLI access](docs/cli.md) | Resource-level checks after sign-in and OAuth consent for native CLIs. |
 

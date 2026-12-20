@@ -11,15 +11,18 @@ With `Passwords: true` and no `Mailer`, administrators manage passwords. `Create
 Use [accountmail](../../accountmail/smtp.go) for plain-text delivery. Load credentials from your application's secret source and pass the sender to `account.Config.Mailer` along with `Passwords: true`. This example uses port 587 and mandatory STARTTLS.
 
 ```go
-sender, err := accountmail.NewSMTP(
-    "smtp.example.org:587", "accounts@example.org", username, password, false,
-)
+sender, err := accountmail.NewSMTP(accountmail.SMTPConfig{
+    Addr:     "smtp.example.org:587",
+    From:     "accounts@example.org",
+    Username: username,
+    Password: password,
+})
 if err != nil {
     return err
 }
 ```
 
-For implicit TLS, typically on port 465, set the final argument to `true`. Both modes check the server certificate and require TLS 1.2 or newer. The adapter uses [go-smtp](https://pkg.go.dev/github.com/emersion/go-smtp) with SASL PLAIN over TLS when both credentials are supplied. Only omit both for a relay that authenticates the application another way. Delivery has a 15-second deadline. Relay acceptance does not guarantee mailbox delivery.
+For implicit TLS, typically on port 465, set `ImplicitTLS: true`. Both modes check the server certificate and require TLS 1.2 or newer. The adapter uses [go-smtp](https://pkg.go.dev/github.com/emersion/go-smtp) with SASL PLAIN over TLS when both credentials are supplied. Only omit both for a relay that authenticates the application another way. `Timeout` defaults to 15 seconds, `RootCAs` optionally supplies custom trust roots, and `Now` injects a clock for the `Date` header. Relay acceptance does not guarantee mailbox delivery.
 
 To use a transactional provider, implement `Send(context.Context, account.Message) error`. Send `To`, `Subject` and `Body` to one recipient. Use a concurrency-safe client. Honor cancellation. Disable click tracking, link rewriting and email previews that expose credentials. Never log the message or put it into analytics. The built-in sender has no tracking pixels or external assets.
 
@@ -27,9 +30,9 @@ To use a transactional provider, implement `Send(context.Context, account.Messag
 
 Usernames are trimmed and lowercased. Use 1–63 ASCII letters, digits, dots, underscores or hyphens with an alphanumeric first character. The account service treats the full email address as case-insensitive and requires a bare ASCII mailbox. Check that this matches your directory before importing identities.
 
-The [password implementation](../../account/password.go) accepts valid UTF-8 with at least 15 code points and at most 1,024 bytes. Spaces are significant. The built-in policy does not check breached-password lists. Supply `Config.RejectPassword` with a fast local lookup for common, compromised and service-specific values. A true result rejects the proposed password. Keep plaintext out of logs and remote checks. See [NIST password guidance](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver).
+The [password policy](../../account/password.go) accepts valid UTF-8 with at least `MinPasswordLength` code points (default 15, floor 8) and at most 1,024 bytes. Spaces are significant. The built-in policy does not check breached-password lists. Supply `Config.RejectPassword` with a fast local lookup for common, compromised and service-specific values. A true result rejects the proposed password. Keep plaintext out of logs and remote checks. See [NIST password guidance](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver).
 
-Passwords use [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id) with 64 MiB, three iterations, parallelism two, a 16-byte random salt and a 32-byte key. Unknown or inactive accounts use a dummy comparison. There are two concurrent hashing slots per service. Budget memory for both. This schema only accepts the current hash format and parameters. Existing bcrypt hashes need a separately planned transition.
+Passwords default to [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id) with 64 MiB, three iterations, parallelism two, a 16-byte random salt, a 32-byte key and two concurrent hashing slots per service. Tune parameters, `MaxMemory` (for rolling upgrades) and `MaxConcurrent` via `account.NewArgon2id`, or supply any `account.PasswordHasher` through `Config.Hasher`. Unknown or inactive accounts still verify against a dummy hash. Budget memory for concurrent jobs.
 
 ## Use the forms or supply your own
 
@@ -45,7 +48,7 @@ Mount `accounts.Routes()` at `/auth/`. Each form has a GET page. POST from the s
 | Change own password | `/auth/change` | `old`, `password` | 303 to login |
 | Sign out | `/auth/logout` | None | 303 to `AfterLogout` |
 
-The built-in forms are intentionally small. To use your own templates, set `Config.Render`. It receives an `account.Page` for every form, form result and refusal, and keeps the routes, checks and redirects above. See [password and OIDC on one account store](README.md#password-and-oidc-on-one-account-store). You can also call `SignInPassword`, `RequestReset`, `AcceptInvite`, `ResetPassword`, `ChangePassword` and `Logout` from your own handlers. Then wrap them in `accounts.Protect` and implement the same rate, input-size and authorization checks. Check any destination with `login.ReturnPath`.
+The built-in forms are intentionally small. To use your own templates, set `Config.Render` (and delegate unchanged page kinds to `account.DefaultRender`). It receives an `account.Page` for every form, form result and refusal, and keeps the routes, checks and redirects above. Set `Config.BasePath` to mount outside `/auth`, or mount individual routes with `accounts.Handler(kind)`. See [password and OIDC on one account store](README.md#password-and-oidc-on-one-account-store). You can also call `SignInPassword`, `RequestReset`, `AcceptInvite`, `ResetPassword`, `ChangePassword` and `Logout` from your own handlers. Then wrap them in `accounts.Protect` and implement the same rate, input-size and authorization checks. Check any destination with `login.ReturnPath`.
 
 ## How links work
 

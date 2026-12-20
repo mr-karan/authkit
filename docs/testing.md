@@ -14,15 +14,15 @@ import (
     "net/http/httptest"
     "testing"
 
-    "github.com/mr-karan/authkit/attempt"
     "github.com/mr-karan/authkit/login"
     "github.com/mr-karan/authkit/loginhttp"
     "github.com/mr-karan/authkit/logintest"
+    "github.com/mr-karan/authkit/store/memory"
 )
 
 func TestLogin(t *testing.T) {
     issuer := logintest.New(t)
-    store, err := attempt.NewMemory(8)
+    store, err := memory.NewAttempts(8)
     if err != nil {
         t.Fatal(err)
     }

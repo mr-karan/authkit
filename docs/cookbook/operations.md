@@ -77,7 +77,7 @@ The SQLite rebuild keeps only the columns authkit defines. Before it changes any
 | OIDC starts | None by default. `loginhttp.New(client).WithStartLimit(perSecond, burst)` adds one token bucket per process, shared by every client. It caps load, not abuse: one client can use it up. Pair it with a per-IP limit at the edge. Over the limit, starts fail with `login.Limited` and `Retry-After`. |
 | Password hashing | Two concurrent jobs per service. Excess work returns 503. Benchmark on your hardware. |
 | Recovery and change mail | One worker, 64 waiting jobs, 20-second context per job. Overflow reports `ErrUnavailable` through `OnError` when configured. |
-| Session cleanup | Schedule `accounts.Purge(ctx)` periodically, for example every 15 minutes. This removes expired and stale sessions and clears expired link digests. Expiry does not depend on cleanup. |
+| Session cleanup | Schedule `accounts.Purge(ctx)` periodically, for example every 15 minutes. On combined stores (`AtomicSessionStore`) this removes expired and stale-revision sessions; on split stores it removes expired sessions only. It also clears expired link digests. Expiry does not depend on cleanup. |
 
 Monitor 401, 403, 429 and 503 rates separately. Count `OnError` events without user or message data. Use `OnEvent` for an audit log and for sign-in metrics by `Kind`, `Method` and `Reason`. The handler must return promptly and be safe to call concurrently. Close the service after HTTP shutdown. Queued work is best effort. An unavailable mail worker must never cause a password reset to bypass proof of mailbox access.
 

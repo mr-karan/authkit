@@ -4,10 +4,10 @@ All storage implementations live under `store/`:
 
 | Package | Backends | Migrations |
 | --- | --- | --- |
-| [`store/memory`](../store/memory) | In-memory accounts, sessions, links and OIDC attempts | None |
+| [`store/memory`](../store/memory) | In-memory accounts, standalone sessions (`memory.NewSessions()`), links and OIDC attempts | None |
 | [`store/sqlite`](../store/sqlite) | SQLite 3.35+ accounts, sessions, links and OIDC attempts | `sqlite.AccountMigrations`, `sqlite.AttemptMigrations` |
 | [`store/postgres`](../store/postgres) | PostgreSQL accounts, sessions, links and OIDC attempts | `postgres.AccountMigrations`, `postgres.AttemptMigrations` |
-| [`store/storetest`](../store/storetest) | Conformance suites (`TestAccounts`, `TestAttempts`) | — |
+| [`store/storetest`](../store/storetest) | Conformance suites (`TestAccounts`, `TestSessions`, `TestAttempts`) | — |
 
 ## Pending OIDC logins
 
@@ -52,6 +52,6 @@ return login.New(ctx, cfg, store)
 ## Writing another store
 
 - For pending logins, implement [`login.AttemptStore`](../login/login.go). Reject duplicate live keys, return `login.ErrFull` on capacity exhaustion, and distinguish a missing attempt from a storage error. A successful `Take` must atomically remove and return the matching live record. Exactly one caller may win across processes. Expiry equal to `now` counts as expired.
-- For accounts, implement [`account.Store`](../account/store.go) and optionally [`account.SessionStore`](../account/store.go) and [`account.LinkStore`](../account/store.go). Stores backing both accounts and sessions may also implement `SessionAuthenticator` and `SessionStarter` for single-query reads and atomic session rotation.
+- For accounts, implement [`account.Store`](../account/store.go) and optionally [`account.SessionStore`](../account/store.go) (with expiry-only `PurgeSessions`) and [`account.LinkStore`](../account/store.go) (on `Store` itself, required when `Mailer` is set). Stores backing both accounts and sessions may also implement `AtomicSessionStore` for single-query reads, atomic session rotation, and revision-aware `PurgeStaleSessions`. SQL `SessionStore` implementations require pairing with their own `Store` because `authkit_sessions` references `authkit_users`.
 
-Run [`storetest.TestAccounts`](../store/storetest/accounts.go) and [`storetest.TestAttempts`](../store/storetest/attempts.go) against separate connections so a process-local mutex cannot mask races.
+Run [`storetest.TestAccounts`](../store/storetest/accounts.go), [`storetest.TestSessions`](../store/storetest/accounts.go) (for standalone session stores) and [`storetest.TestAttempts`](../store/storetest/attempts.go) against separate connections so a process-local mutex cannot mask races.

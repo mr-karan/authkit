@@ -16,22 +16,22 @@ This document audits every hardcoded choice in authkit `v0.3.0` (`ef01e20`) and 
 | **DB engine & driver** | `account/account.go:81,87` (`Config.DB`, `Config.ReadDB`), `attempt/sql.go` (`postgres bool`), root `go.mod` (`modernc.org/sqlite`, `pgx/v5` in tests and examples) | `account.Store`, `account.SessionStore`, `account.LinkStore`, `login.AttemptStore`. SQL stores accept `*sql.DB` (caller owns driver); memory stores need no DB. | `store/sqlite`, `store/postgres`, `store/memory` |
 | **SQL dialect** | `$1` placeholders, `RETURNING`, `ON CONFLICT ... DO UPDATE`, `INTEGER` booleans, JSON `oidc_groups` across 26 SQL queries and 2 transactions in `account/{account,admin,admit,mail,password,session}.go`; `BEGIN IMMEDIATE` vs `FOR UPDATE` in `attempt/sql.go` | Encapsulated inside `store/sqlite` and `store/postgres` behind `account.Store`, `SessionStore`, `LinkStore`, and `login.AttemptStore`. `account` drops `database/sql`. | `store/sqlite` (SQLite 3.35+), `store/postgres` (PostgreSQL) |
 | **Migrations** | `account/migrations/{sqlite,postgres}/*.sql` embedded in `account` (`account.SQLiteMigrations`, `account.PostgresMigrations`); `attempt/{sqlite,postgres}.sql` in `attempt` | Owned by each store package: `sqlite.AccountMigrations`, `sqlite.AttemptMigrations`, `postgres.AccountMigrations`, `postgres.AttemptMigrations`. Same SQL steps as `v0.3.0`; applications still execute migrations themselves. | Embedded `[]string` in `store/sqlite` and `store/postgres` |
-| **Account, session & token storage** | All 28 SQL/transaction calls in `account/` couple users, sessions, and one-time links to one `*sql.DB`; `login.AttemptStore` already exists (`login/login.go:44`) | Three focused interfaces in `account`: `Store` (accounts), `SessionStore` (browser sessions, optional — defaults to `Store` if implemented), and `LinkStore` (invite/reset tokens, optional — required only when `Mailer != nil`, defaults to `Store` if implemented). Optional `SessionAuthenticator` and `SessionStarter` fast paths keep single-query JOIN and single-transaction rotation when `Store` and `Sessions` share a SQL backend. `login.AttemptStore` stays unchanged. | `store/sqlite`, `store/postgres`, and `store/memory` each implement all three account interfaces plus `NewAttempts` for `login.AttemptStore` |
-| **Mailer & email composition** | `account.Mailer` (`account/mail.go:22`) is already a 1-method interface; plain-text subjects/bodies and `/auth/invite#` / `/auth/reset#` URLs hardcoded in `account/mail.go:61,102,129`; queue size `64` (`account/account.go:222`), `20s` timeout (`account/mail.go:58`), `7d`/`30m`/`5m` TTLs (`account/mail.go:83,119,120`); `accountmail/smtp.go:41,54,26` hardcodes positional args, `15s` timeout, and unexported `roots` | Keep `account.Mailer` (`Send(context.Context, Message) error`). Add optional `Config.FormatMail func(MailData) Message` (redacted `MailData`) and `InviteTTL`, `ResetTTL`, `ResetCooldown` on `account.Config`. Keep the internal async worker concrete (durable queues plug in behind `Mailer`). In `accountmail`, replace positional args with `SMTPConfig` (`Addr`, `From`, `Username`, `Password`, `ImplicitTLS`, `Timeout`, `RootCAs`, `Now`). | Built-in plain-text templates (`7d` invite, `30m` reset, `5m` cooldown); `accountmail.NewSMTP(SMTPConfig)` with 15s timeout and mandatory TLS |
-| **Password hashing & policy** | `account/password.go:13` hardcodes `var params` (Argon2id 64 MiB, t=3, p=2, exact-match verify), `slots` semaphore = 2 (`account/account.go:195`), min length `15` (`account/password.go:16`), direct `argon2id` calls (`account/account.go:216`, `account/password.go:26,62,67`) | `account.PasswordHasher` (2 methods: `Hash(ctx, password) (string, error)`, `Verify(ctx, password, encodedHash) (bool, error)`). Default `account.NewArgon2id(Argon2idConfig)` configures work factors, `MaxMemory` verification ceiling, and `MaxConcurrent` (enabling rolling upgrades). Keep `Config.RejectPassword` and add `Config.MinPasswordLength` (default `15`, floor `8`, 1024-byte UTF-8 ceiling stays enforced). | `account.NewArgon2id(Argon2idConfig{})`: 64 MiB, t=3, p=2, salt 16, key 32, max 2 concurrent |
+| **Account, session & token storage** | All 28 SQL/transaction calls in `account/` couple users, sessions, and one-time links to one `*sql.DB`; `login.AttemptStore` already exists (`login/login.go:44`) | Two independently swappable storage seams plus one capability interface: `Store` (accounts), `SessionStore` (browser sessions, optional — defaults to `Store` if implemented; `PurgeSessions` is expiry-only), and `LinkStore` (invite/reset tokens, optional capability on `Store` required only when `Mailer != nil` so link mutations stay atomic with user state). Optional `AtomicSessionStore` keeps single-query JOIN reads, single-transaction rotation, and revision-aware `PurgeStaleSessions` when `Store` and `Sessions` refer to the same backend. `login.AttemptStore` stays unchanged. | `store/sqlite`, `store/postgres`, and `store/memory` each implement all account interfaces plus `NewAttempts`; `store/memory` also exports standalone `memory.NewSessions()` |
+| **Mailer & email composition** | `account.Mailer` (`account/mail.go:22`) is already a 1-method interface; plain-text subjects/bodies and `/auth/invite#` / `/auth/reset#` URLs hardcoded in `account/mail.go:61,102,129`; queue size `64` (`account/account.go:222`), `20s` timeout (`account/mail.go:58`), `7d`/`30m`/`5m` TTLs (`account/mail.go:83,119,120`); `accountmail/smtp.go:41,54,26` hardcodes positional args, `15s` timeout, and unexported `roots` | Keep `account.Mailer` (`Send(context.Context, Message) error`). Add optional `Config.FormatMail func(MailData) Message` (redacted `MailData`; recipient `To` is always forced to `MailData.To`, and worker panics report `ErrUnavailable`) and `InviteTTL`, `ResetTTL`, `ResetCooldown` on `account.Config`. Keep the internal async worker concrete (durable queues plug in behind `Mailer`). In `accountmail`, replace positional args with `SMTPConfig` (`Addr`, `From`, `Username`, `Password`, `ImplicitTLS`, `Timeout`, `RootCAs`, `Now`) redacted in `String`, `GoString`, `LogValue`, and `MarshalJSON`. | Built-in plain-text templates (`7d` invite, `30m` reset, `5m` cooldown); `accountmail.NewSMTP(SMTPConfig)` with 15s timeout and mandatory TLS |
+| **Password hashing & policy** | `account/password.go:13` hardcodes `var params` (Argon2id 64 MiB, t=3, p=2, exact-match verify), `slots` semaphore = 2 (`account/account.go:195`), min length `15` (`account/password.go:16`), direct `argon2id` calls (`account/account.go:216`, `account/password.go:26,62,67`) | `account.PasswordHasher` (2 methods: `Hash(ctx, password) (string, error)`, `Verify(ctx, password, encodedHash) (bool, error)`). Default `account.NewArgon2id(Argon2idConfig)` configures work factors, `MaxMemory`/`MaxIterations`/`MaxParallelism` verification ceilings, and `MaxConcurrent` (enabling rolling upgrades). Keep `Config.RejectPassword` and add `Config.MinPasswordLength` (default `15`, floor `8`, 1024-byte UTF-8 ceiling stays enforced) plus `Service.MinPasswordLength()`. | `account.NewArgon2id(Argon2idConfig{})`: 64 MiB, t=3, p=2, salt 16, key 32, max 2 concurrent |
 | **Clock & random sources** | Unexported `s.now` (`account/account.go:194`) and `c.clock` (`login/config.go:253`); direct `time.Now()` in `loginhttp/http.go:28`, `loginhttp/limit.go:48`, `accountmail/smtp.go:81`; `rand.Text()` for user IDs (`account/account.go:277`, `account/admit.go:127`, `account/password.go:167`); `crypto/rand` for secrets (`account/account.go:238`, `login/login.go:88`) | **No `Clock` interface:** add `Now func() time.Time` to `account.Config`, `login.Config`, `accountmail.SMTPConfig`, and `loginhttp.Web.WithClock`. **No pluggable CSPRNG:** keep `crypto/rand` fixed for session tokens, link secrets, state, nonce, and PKCE verifiers to prevent weak-PRNG mistakes. Add optional `NewID func() string` on `account.Config` for custom account ID formats (UUIDv7, ULID, prefixed IDs). | `time.Now`, `crypto/rand.Text` (IDs), `crypto/rand.Reader` (secrets) |
-| **Rate-limit backend** | `account/limit.go` hardcodes a per-process 1-minute fixed window (`8192` keys at line 39), `r.RemoteAddr` (IPv6 `/64`), and fixed counts (`20`/`10`/`10`); `loginhttp/limit.go` hardcodes a per-process global token bucket (`WithStartLimit`) | New zero-dependency package `ratelimit` with 1-method interface `Limiter`. Wire into `account.Config.RateLimiter` (plus optional `ClientKey func(*http.Request) string` and `Limits` struct) and `loginhttp.Web.WithRateLimiter`. Keys never contain raw usernames or secrets. | `ratelimit.NewMemory(ratelimit.MemoryConfig{MaxKeys: 8192})` for `account`; keep `loginhttp.Web.WithStartLimit(perSec, burst)` as the 1-call local default |
+| **Rate-limit backend** | `account/limit.go` hardcodes a per-process 1-minute fixed window (`8192` keys at line 39), `r.RemoteAddr` (IPv6 `/64`), and fixed counts (`20`/`10`/`10`); `loginhttp/limit.go` hardcodes a per-process global token bucket (`WithStartLimit`) | New zero-dependency package `ratelimit` with 1-method interface `Limiter`. Wire into `account.Config.Limits` (`RateLimits{Limiter, ClientKey, Window, FormPerClient, LoginPerUsername, ForgotPerClient}`; empty `ClientKey` falls back to `RemoteAddr`) and `loginhttp.Web.WithRateLimiter`. Username limiter keys are domain-separated SHA-256 digests (`origin + "\x00" + normalized username`), avoiding plaintext usernames in limiter keys (though common usernames remain guessable by an external limiter). | `ratelimit.NewMemory(ratelimit.MemoryConfig{MaxKeys: 8192})` for `account`; keep `loginhttp.Web.WithStartLimit(perSec, burst)` as the 1-call local default |
 | **Rendering** | `account/account.go:120` (`Config.Render`) is already pluggable; `builtin` template and CSP are unexported (`account/http.go:284`); `ErrPassword` message hardcodes `15` (`account/http.go:49,265`) | Keep `Config.Render func(http.ResponseWriter, *http.Request, Page)` with no wrapper interface. Export `account.DefaultRender` so custom renderers can handle selected page kinds and delegate the rest. Format password-length text and `minlength` attribute from `MinPasswordLength`. | `account.DefaultRender` (minimal CSP-protected HTML forms + plain-text errors) |
 | **HTTP routing** | `account/http.go:99` (`Routes()`) hardcodes the `/auth/` prefix, an internal `http.ServeMux`, and `/auth/login` redirects; `Protect` uses `http.CrossOriginProtection` + exact `Origin`; `loginhttp` is already router-agnostic via `net/http` | **No custom `Router` interface:** standard `http.Handler` already composes with `http.ServeMux` and third-party routers. Add `Config.BasePath string` (default `"/auth"`) so routes, redirects, built-in links, and mail links stay aligned; add `Service.Handler(kind PageKind) http.Handler` for mounting individual routes without `Routes()`'s internal mux. Keep cookie security flags (`HttpOnly`, `Secure`, `Path=/`, `SameSite=Lax`) fixed; optionally expose `AttemptLifetime` and `MaxPending` on `login.Config` (defaults `5m` / `4`). | `Service.Routes()` mounted at `/auth/`; `loginhttp.New(client).Handlers(...)` |
 
 ### Per-seam notes
 
 - **DB engine, SQL dialect & migrations.** Engine-specific details stay strictly inside `store/sqlite` and `store/postgres`. Callers still create and configure `*sql.DB` (driver choice, connection pool, busy timeout, TLS) and run migrations explicitly. SQLite step 2's rebuild guards move unchanged into `store/sqlite/migrations/account/0002_oidc_admission.sql`.
-- **Storage split.** Separating `Store`, `SessionStore`, and `LinkStore` lets an app keep accounts in PostgreSQL or SQLite while moving ephemeral sessions to Redis or keeping link tokens in a TTL store. When one SQL store satisfies both `Store` and `SessionStore`, the optional fast paths avoid extra round trips without widening the required interfaces.
-- **Mailer & email composition.** Keeping the in-memory worker concrete avoids inventing a queue abstraction inside `account`. Applications needing durable delivery retries implement `account.Mailer` to enqueue the message in their own job system. `MailData` redacts link tokens in `String`, `GoString`, and `MarshalJSON` just like `Message`.
-- **Password hashing & policy.** Exposing `MaxMemory` as a separate bound from the creation parameters lets operators increase Argon2id cost on new hashes while continuing to verify existing hashes during a rolling migration.
+- **Storage split.** Separating `Store` and `SessionStore` lets an app keep accounts in PostgreSQL or SQLite while moving ephemeral sessions to Redis (or `memory.NewSessions()` in tests). SQL `SessionStore` implementations still require pairing with their own `Store` because `authkit_sessions` references `authkit_users`. `LinkStore` stays a capability interface on `Store` because invite creation, password updates, disabling, and link redemption must be atomic with account state. When `Config.Sessions` is nil or references the same backend as `Config.Store`, `AtomicSessionStore` keeps single-query reads, single-transaction rotation, and revision-aware cleanup without widening the required interfaces.
+- **Mailer & email composition.** Keeping the in-memory worker concrete avoids inventing a queue abstraction inside `account`. Applications needing durable delivery retries implement `account.Mailer` to enqueue the message in their own job system. `MailData` redacts link tokens in `String`, `GoString`, `LogValue`, and `MarshalJSON` just like `Message`. `Service` always overwrites `Message.To` with `MailData.To` after formatting, and recovers panics in the worker by reporting `ErrUnavailable`.
+- **Password hashing & policy.** Exposing `MaxMemory`, `MaxIterations`, and `MaxParallelism` separately from creation parameters lets operators increase Argon2id cost on new hashes while continuing to verify existing hashes during a rolling migration. During a rolling upgrade, the dummy hash for unknown usernames uses the new parameters while existing accounts still verify with their stored cost, so response timing can temporarily distinguish existing usernames until hashes are upgraded.
 - **Clock & randomness.** A `func() time.Time` field replaces a single-method `Clock` interface and stays trivial to inject in tests. Keeping `crypto/rand` non-configurable removes an entire class of misconfiguration bugs.
-- **Rate limiting.** `account` hashes normalized usernames before constructing limiter keys, and `loginhttp` uses a global key for start throttling, so external limiter backends never observe raw usernames, emails, or tokens.
+- **Rate limiting.** `account` hashes `origin + "\x00" + normalized username` with SHA-256 before constructing limiter keys (so multi-replica limiters agree on keys while avoiding plaintext usernames, though common usernames remain guessable by an external limiter), and `loginhttp` uses a global key for start throttling. Empty `ClientKey` return values fall back to `RemoteAddr`.
 - **Rendering & routing.** Exporting `DefaultRender` eliminates copying the built-in CSP and token-fragment script when an app only wants to customize one page (such as login). `BasePath` keeps built-in links, form actions, and generated mail links consistent when mounted outside `/auth`.
 
 ## 2. Core interface definitions
@@ -57,6 +57,17 @@ type StoredUser struct {
 	Groups       []string
 }
 
+// OIDCUpdate describes fields to apply to an enabled OIDC account.
+// SetEmail replaces the stored email (empty clears it). Role, when non-empty,
+// replaces the stored role; an empty Role keeps the current stored role.
+// Groups always replaces the stored group snapshot (nil or empty clears it).
+type OIDCUpdate struct {
+	SetEmail bool
+	Email    string
+	Role     string
+	Groups   []string
+}
+
 // Store persists accounts. All methods must be safe for concurrent use.
 // Return ErrNotFound for missing rows and ErrConflict for uniqueness clashes.
 // Any other error is mapped to ErrUnavailable by Service.
@@ -67,9 +78,9 @@ type Store interface {
 	GetByOIDC(ctx context.Context, issuer, subject string) (StoredUser, error)
 	List(ctx context.Context) ([]StoredUser, error)
 
-	// UpdateOIDC updates email, role, and groups only when the account is
-	// enabled, returning the updated revision (or ErrNotFound / ErrConflict).
-	UpdateOIDC(ctx context.Context, id, email, role string, groups []string) (int64, error)
+	// UpdateOIDC applies upd only when the account exists, is an OIDC account,
+	// and is enabled, returning the current revision (or ErrNotFound / ErrConflict).
+	UpdateOIDC(ctx context.Context, id string, upd OIDCUpdate) (revision int64, err error)
 
 	// SetRole updates the role of an active or disabled claimed account
 	// (password or OIDC), returning its username.
@@ -103,32 +114,31 @@ type Session struct {
 }
 
 // SessionStore persists browser sessions. Optional on account.Config when
-// Config.Store also implements SessionStore.
+// Config.Store also implements SessionStore. SQL implementations require
+// pairing with their own Store because authkit_sessions references authkit_users.
 type SessionStore interface {
 	CreateSession(ctx context.Context, s Session) error
 	GetSession(ctx context.Context, digest string, now time.Time) (Session, error)
 	DeleteSession(ctx context.Context, digest string) (userID string, err error)
 	DeleteUserSessions(ctx context.Context, userID string) error
+	// PurgeSessions removes only expired sessions (expires <= now).
 	PurgeSessions(ctx context.Context, now time.Time) error
 }
 ```
 
-To keep single-query `JOIN` reads and single-transaction session rotation when `Store` and `Sessions` share a SQL backend, `Service` checks two optional fast-path interfaces:
+To keep single-query `JOIN` reads, single-transaction session rotation, and revision-aware cleanup when `Store` and `Sessions` refer to the same backend, `Service` checks one optional fast-path interface:
 
 ```go
-// SessionAuthenticator resolves a live session and its account in one read.
-type SessionAuthenticator interface {
+// AtomicSessionStore is implemented by stores that back both accounts and
+// sessions in one storage engine.
+type AtomicSessionStore interface {
 	AuthenticateSession(ctx context.Context, digest string, now time.Time) (StoredUser, error)
-}
-
-// SessionStarter inserts a new session and deletes the rotated one atomically,
-// verifying the account is enabled and matches expectRevision in the same write.
-type SessionStarter interface {
 	StartSession(ctx context.Context, s Session, replaceDigest string) (StoredUser, error)
+	PurgeStaleSessions(ctx context.Context, now time.Time) error
 }
 ```
 
-Third-party stores only need to implement `Store` and `SessionStore`; `Service` falls back safely when the fast-path interfaces are absent.
+Third-party stores only need to implement `Store` and `SessionStore`; `Service` falls back safely when `AtomicSessionStore` is absent.
 
 ```go
 // LinkKind identifies a one-time emailed account link.
@@ -140,8 +150,8 @@ const (
 )
 
 // LinkStore persists single-use invitation and password reset links.
-// Required only when Config.Mailer is non-nil; optional when Config.Store
-// also implements LinkStore.
+// It is an optional capability interface implemented by Config.Store and is
+// required only when Config.Mailer is non-nil.
 type LinkStore interface {
 	// UpsertInvite creates a pending local account or rotates its invite link
 	// when username, role, and email match an enabled pending local account.
@@ -180,15 +190,18 @@ type PasswordHasher interface {
 
 // Argon2idConfig configures the default Argon2id hasher. Zero fields use
 // safe defaults: 64 MiB memory, 3 iterations, parallelism 2, 16-byte salt,
-// 32-byte key, MaxMemory = Memory, and MaxConcurrent = 2.
+// 32-byte key, MaxMemory = Memory, MaxIterations = max(4*Iterations, 16),
+// MaxParallelism = max(4*Parallelism, 16), and MaxConcurrent = 2.
 type Argon2idConfig struct {
-	Memory        uint32
-	Iterations    uint32
-	Parallelism   uint8
-	SaltLength    uint32
-	KeyLength     uint32
-	MaxMemory     uint32 // upper bound accepted when verifying existing hashes
-	MaxConcurrent int
+	Memory         uint32
+	Iterations     uint32
+	Parallelism    uint8
+	SaltLength     uint32
+	KeyLength      uint32
+	MaxMemory      uint32 // upper bound accepted when verifying existing hashes
+	MaxIterations  uint32 // upper bound accepted when verifying existing hashes
+	MaxParallelism uint8  // upper bound accepted when verifying existing hashes
+	MaxConcurrent  int
 }
 
 func NewArgon2id(cfg Argon2idConfig) (*Argon2id, error)
@@ -279,10 +292,12 @@ authkit/
 ├── accountcli/      # CLI admin commands over *account.Service (unchanged API)
 ├── accountmail/     # SMTP adapter configured via SMTPConfig
 ├── store/
-│   ├── memory/      # Zero-SQL in-memory Accounts (Store+SessionStore+LinkStore) & Attempts
+│   ├── memory/      # Zero-SQL in-memory Accounts, standalone Sessions & Attempts
 │   ├── sqlite/      # SQLite 3.35+ Accounts + Attempts + embedded AccountMigrations/AttemptMigrations
 │   ├── postgres/    # PostgreSQL Accounts + Attempts + embedded AccountMigrations/AttemptMigrations
-│   └── storetest/   # Exported conformance suites: TestAccounts, TestAttempts
+│   └── storetest/   # Exported conformance suites: TestAccounts, TestSessions, TestAttempts
+├── internal/
+│   └── sqlstore/    # Shared SQL query and attempt logic used by store/sqlite and store/postgres
 └── examples/
     ├── web/         # OIDC + SCS example using store/memory
     └── accounts/    # Local + OIDC example using store/sqlite
@@ -353,8 +368,10 @@ if err != nil {
 accounts, err := account.New(account.Config{
 	Store:             pgStore,
 	Sessions:          redisSessions,       // custom account.SessionStore
-	RateLimiter:       redisLimiter,        // custom ratelimit.Limiter
-	ClientKey:         trustedProxyClientIP,
+	Limits: account.RateLimits{
+		Limiter:   redisLimiter,        // custom ratelimit.Limiter
+		ClientKey: trustedProxyClientIP,
+	},
 	Hasher:            hasher, // from account.NewArgon2id(account.Argon2idConfig{Memory: 128 * 1024, MaxMemory: 128 * 1024, MaxConcurrent: 4})
 	MinPasswordLength: 16,
 	BasePath:          "/account",
@@ -377,7 +394,7 @@ accounts, err := account.New(account.Config{
 
 ## 5. Security invariants preserved across seams
 
-- **Instant revocation on split stores.** When `Store` and `SessionStore` are separate backends (for example, PostgreSQL accounts and Redis sessions), `Authenticate` reads the session from `SessionStore`, loads the account from `Store`, and rejects the request unless `!u.Disabled && u.Revision == sess.Revision`. After creating a session in `SessionStore`, `Service` re-reads the account revision when `SessionStarter` is unavailable; if the account was disabled or its revision changed during sign-in, it deletes the newly created session and returns `ErrDenied` with `ReasonChanged`.
+- **Instant revocation on split stores.** When `Store` and `SessionStore` are separate backends (for example, PostgreSQL accounts and Redis sessions), `Authenticate` reads the session from `SessionStore`, loads the account from `Store`, and rejects the request unless `!u.Disabled && u.Revision == sess.Revision`. After creating a session in `SessionStore`, `Service` re-reads the account revision when `AtomicSessionStore` is unavailable; if the account was disabled or its revision changed during sign-in, it deletes the newly created session and returns `ErrDenied` with `ReasonChanged`. `Purge` uses expiry-only `PurgeSessions` on split stores so live sessions are never dropped when the session backend has no user table.
 - **Single-use conditional link redemption.** `LinkStore.RedeemLink` owns the atomic conditional write checking link digest, kind, expiry, disabled flag, and lifecycle state (pending for invite, active password for reset). `Service` runs password hashing before calling `RedeemLink`, never holding a database transaction open across Argon2id.
 - **No error leakage.** Stores return factual sentinels (`ErrNotFound`, `ErrConflict`); `Service` maps all unexpected storage errors to `ErrUnavailable` without exposing driver text, SQL statements, or bind values.
 - **Timing-safe password verification.** On unknown usernames, `Service` still calls `Hasher.Verify` against a precomputed dummy hash generated at startup through the configured `PasswordHasher`.
@@ -459,7 +476,7 @@ Work proceeds on a feature branch with test-first commits for each behavioral ch
 
 1. Add `ratelimit` (`Limiter`, `MemoryConfig`, `NewMemory`) with race tests; wire into `loginhttp` (`WithRateLimiter`, `WithClock`) and `account`.
 2. Add `login.Config` fields (`Now`, `AttemptLifetime`, `MaxPending`) and generic helpers (`Claim[T]`, `TokenClaim[T]`) with tests.
-3. Extract `account` interfaces (`Store`, `SessionStore`, `LinkStore`, `SessionAuthenticator`, `SessionStarter`, `PasswordHasher`, `Argon2idConfig`, `NewArgon2id`, `DefaultRender`, `BasePath`, `Handler`, `FormatMail`, `NewID`, `Now`, `InviteTTL`, `ResetTTL`, `ResetCooldown`, `MinPasswordLength`, `Limits`, `ClientKey`), plus `store/memory` and `store/storetest`.
+3. Extract `account` interfaces (`Store`, `SessionStore`, `LinkStore`, `AtomicSessionStore`, `PasswordHasher`, `Argon2idConfig`, `NewArgon2id`, `DefaultRender`, `BasePath`, `Handler`, `FormatMail`, `NewID`, `Now`, `InviteTTL`, `ResetTTL`, `ResetCooldown`, `MinPasswordLength`, `Limits`), plus `store/memory` (including standalone `Sessions`) and `store/storetest`.
 4. Add `store/sqlite` and `store/postgres` with exact `v0.3.0` SQL migrations, SQLite step-2 guards, account/session/link stores, fast-path interfaces, and attempt stores; run `store/storetest` conformance on both engines.
 5. Update `accountmail` (`SMTPConfig`), `examples/`, and docs; remove `attempt/`.
 6. Run `gofmt`, `go vet ./...`, `go mod tidy -diff`, and `go test -race -count=1 ./...` on Go 1.26 and Go 1.27 (including PostgreSQL), then complete two automated review rounds and report any open findings before tagging or releasing.

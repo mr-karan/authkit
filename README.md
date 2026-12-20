@@ -171,10 +171,10 @@ To add OIDC, pass `accounts.AdmitOIDC(admit)` as the `signIn` argument to `Mount
 | [`login`](login) | Provider configuration, OIDC authorization code flow, verified claims, generic `Claim`/`TokenClaim` helpers and failure classification. |
 | [`loginhttp`](loginhttp) | Standard `net/http` handlers, pluggable start rate limiting and direct `Begin` and `Finish` integration. |
 | [`ratelimit`](ratelimit) | Small `Limiter` interface and in-memory fixed-window default. |
-| [`store/memory`](store/memory) | Zero-dependency in-memory account, session, link and OIDC attempt stores. |
+| [`store/memory`](store/memory) | Zero-dependency in-memory account, standalone session, link and OIDC attempt stores. |
 | [`store/sqlite`](store/sqlite) | SQLite 3.35+ account, session, link and OIDC attempt stores with embedded migrations. |
 | [`store/postgres`](store/postgres) | PostgreSQL account, session, link and OIDC attempt stores with embedded migrations. |
-| [`store/storetest`](store/storetest) | Reusable conformance test suites for account and attempt stores. |
+| [`store/storetest`](store/storetest) | Reusable conformance test suites for account, session and attempt stores. |
 | [`logintest`](logintest) | Loopback TLS identity provider for integration tests with PKCE, UserInfo and key rotation. |
 
 The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) and [x/oauth2](https://pkg.go.dev/golang.org/x/oauth2). The runtime packages use standard `net/http` and leave SQL driver selection to the application.

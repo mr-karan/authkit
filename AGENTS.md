@@ -6,7 +6,7 @@ Authkit supports OIDC and optional SQL-backed accounts for Go web apps. Read the
 
 - Put protocol and claim checks in `login`. Use go-oidc and x/oauth2. Keep signing, JWT parsing and PKCE primitives upstream.
 - Put HTTP translation in `loginhttp`. Handlers must call the same Begin and Finish methods as a custom integration. Preserve raw query bytes and duplicate cookie names.
-- Put pending login stores in `store/memory`, `store/sqlite`, and `store/postgres`. Keep the `AttemptStore` interface and record types in `login` so the dependency points one way. Keep SQL drivers and `database/sql` out of `login` and `account`.
+- Put pending login and account stores in `store/memory`, `store/sqlite`, and `store/postgres` (sharing SQL queries in `internal/sqlstore`). Keep the `AttemptStore` interface and record types in `login` so the dependency points one way. Keep SQL drivers and `database/sql` out of `login` and `account`.
 - Put rate-limit interfaces and the in-memory default in `ratelimit` (stdlib only).
 - Keep the OIDC packages independent. They return a verified identity. The application can select the optional account service or provide its own admission and session code. Avoid application imports, vendor-specific account models and framework dependencies in the core.
 - Put synthetic TLS issuer behavior in `logintest`. Production packages must never import test helpers or example dependencies.

@@ -404,3 +404,7 @@ func TestFormGuards(t *testing.T) {
 		t.Fatal("unknown account")
 	}
 }
+
+func oidcID(subject string) login.ExternalID {
+	return login.ExternalID{Issuer: "https://idp.example", Subject: subject}
+}

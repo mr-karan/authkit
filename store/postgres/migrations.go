@@ -5,7 +5,8 @@ package postgres
 
 import (
 	"embed"
-	"io/fs"
+
+	"github.com/mr-karan/authkit/internal/sqlstore"
 )
 
 //go:embed migrations
@@ -14,24 +15,13 @@ var migrations embed.FS
 // AccountMigrations lists the PostgreSQL account schema steps in order. Apply
 // each step once, in its own transaction, and record how many steps ran.
 // Later releases only append steps.
-var AccountMigrations = load("account")
+var AccountMigrations []string
 
 // AttemptMigrations lists the PostgreSQL pending-OIDC-attempt schema steps in
 // order.
-var AttemptMigrations = load("attempt")
+var AttemptMigrations []string
 
-func load(dir string) []string {
-	names, err := fs.Glob(migrations, "migrations/"+dir+"/*.sql")
-	if err != nil || len(names) == 0 {
-		panic("postgres: missing migrations for " + dir)
-	}
-	steps := make([]string, len(names))
-	for i, name := range names {
-		b, err := migrations.ReadFile(name)
-		if err != nil {
-			panic(err)
-		}
-		steps[i] = string(b)
-	}
-	return steps
+func init() {
+	AccountMigrations = sqlstore.LoadMigrations(migrations, "postgres", "account")
+	AttemptMigrations = sqlstore.LoadMigrations(migrations, "postgres", "attempt")
 }

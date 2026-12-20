@@ -5,7 +5,8 @@ package sqlite
 
 import (
 	"embed"
-	"io/fs"
+
+	"github.com/mr-karan/authkit/internal/sqlstore"
 )
 
 //go:embed migrations
@@ -16,23 +17,12 @@ var migrations embed.FS
 // releases only append steps. SQLite step 2 rebuilds authkit_users; see its
 // header comments and the operations guide before applying to an existing
 // populated table.
-var AccountMigrations = load("account")
+var AccountMigrations []string
 
 // AttemptMigrations lists the SQLite pending-OIDC-attempt schema steps in order.
-var AttemptMigrations = load("attempt")
+var AttemptMigrations []string
 
-func load(dir string) []string {
-	names, err := fs.Glob(migrations, "migrations/"+dir+"/*.sql")
-	if err != nil || len(names) == 0 {
-		panic("sqlite: missing migrations for " + dir)
-	}
-	steps := make([]string, len(names))
-	for i, name := range names {
-		b, err := migrations.ReadFile(name)
-		if err != nil {
-			panic(err)
-		}
-		steps[i] = string(b)
-	}
-	return steps
+func init() {
+	AccountMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "account")
+	AttemptMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "attempt")
 }

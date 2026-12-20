@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -120,5 +123,50 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 	check(t, err)
 	if u.Username != "sam" || !slices.Equal(u.Groups, []string{"dev", "ops"}) {
 		t.Fatalf("admitted user: %+v", u)
+	}
+}
+
+func TestConcurrentUpdateOIDCEmailConflict(t *testing.T) {
+	db, _ := openIsolatedSchema(t)
+	db.SetMaxOpenConns(4)
+	for _, step := range postgres.AccountMigrations {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	st, err := postgres.NewAccounts(db)
+	check(t, err)
+	ctx := t.Context()
+	check(t, st.Create(ctx, account.StoredUser{ID: "u1", Username: "u1", Role: "member", Revision: 1, Issuer: "https://idp.example", Subject: "s1"}))
+	check(t, st.Create(ctx, account.StoredUser{ID: "u2", Username: "u2", Role: "member", Revision: 1, Issuer: "https://idp.example", Subject: "s2"}))
+
+	for i := range 20 {
+		email := fmt.Sprintf("shared-%d@example.org", i)
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, id := range []string{"u1", "u2"} {
+			wg.Go(func() {
+				<-start
+				_, uerr := st.UpdateOIDC(ctx, id, account.OIDCUpdate{SetEmail: true, Email: email})
+				errs <- uerr
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		wins, conflicts := 0, 0
+		for uerr := range errs {
+			switch {
+			case uerr == nil:
+				wins++
+			case errors.Is(uerr, account.ErrConflict):
+				conflicts++
+			default:
+				t.Fatalf("round %d: got %v, want nil or ErrConflict", i, uerr)
+			}
+		}
+		if wins != 1 || conflicts != 1 {
+			t.Fatalf("round %d: wins=%d conflicts=%d", i, wins, conflicts)
+		}
 	}
 }

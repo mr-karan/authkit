@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -13,8 +14,16 @@ import (
 // User is a snapshot of the current account for one request.
 // Can checks exact global permissions. The zero value grants nothing.
 type User struct {
-	ID, Username, Email, Role string
-	grants                    map[string]bool
+	ID, Username, Role string
+	// Email is empty for an OIDC account stored without one.
+	Email string
+	// Issuer and Subject identify an OIDC account. Both are empty for a
+	// local account.
+	Issuer, Subject string
+	// Groups is the snapshot an Admit hook stored at the last sign-in.
+	// Treat it as data for the application's own access decisions.
+	Groups []string
+	grants map[string]bool
 }
 
 // Can reports whether the account's role grants the exact action.
@@ -155,19 +164,20 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 		return User{}, ErrDenied
 	}
 	var u User
-	var local bool
-	err := s.read.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.email,u.role,u.issuer IS NULL
+	var groups sql.NullString
+	err := s.read.QueryRowContext(r.Context(), `SELECT u.id,u.username,COALESCE(u.email,''),u.role,
+        COALESCE(u.issuer,''),COALESCE(u.subject,''),u.oidc_groups
         FROM authkit_sessions s JOIN authkit_users u ON u.id=s.user_id
         WHERE s.digest=$1 AND s.expires>$2 AND s.revision=u.revision AND u.disabled=0`,
-		digest(raw), s.now().Unix()).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &local)
+		digest(raw), s.now().Unix()).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &u.Issuer, &u.Subject, &groups)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrDenied
 	}
-	if err != nil {
+	if err != nil || (groups.Valid && json.Unmarshal([]byte(groups.String), &u.Groups) != nil) {
 		return User{}, ErrUnavailable
 	}
 	u.grants = s.roles[u.Role]
-	if u.grants == nil || (local && !s.passwords) {
+	if u.grants == nil || (u.Issuer == "" && !s.passwords) {
 		return User{}, ErrDenied
 	}
 	return u, nil

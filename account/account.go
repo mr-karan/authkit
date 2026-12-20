@@ -220,15 +220,26 @@ func affected(res sql.Result, err error) error {
 
 // ProvisionOIDC registers an exact identity obtained by a trusted provisioning
 // process. Never take the role, issuer or subject from an unauthenticated form.
+// The email address is optional. It returns ErrConflict when the username,
+// email or identity is taken.
 func (s *Service) ProvisionOIDC(ctx context.Context, username, email, role string, id login.ExternalID) error {
 	username, email = normalize(username), normalize(email)
-	if !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil || id.Issuer == "" || id.Subject == "" {
+	if !label.MatchString(username) || (email != "" && !validEmail(email)) || s.roles[role] == nil ||
+		id.Issuer == "" || id.Subject == "" {
 		return ErrDenied
 	}
+	var address any
+	if email != "" {
+		address = email
+	}
 	uid := rand.Text()
-	if err := affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users
+	err := affected(s.db.ExecContext(ctx, `INSERT INTO authkit_users
         (id,username,email,role,issuer,subject) VALUES ($1,$2,$3,$4,$5,$6)
-        ON CONFLICT DO NOTHING`, uid, username, email, role, id.Issuer, id.Subject)); err != nil {
+        ON CONFLICT DO NOTHING`, uid, username, address, role, id.Issuer, id.Subject))
+	if errors.Is(err, ErrDenied) {
+		return ErrConflict
+	}
+	if err != nil {
 		return err
 	}
 	s.emit(ctx, Event{Kind: "created", Method: "oidc", Reason: "provisioned", UserID: uid, Username: username,

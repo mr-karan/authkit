@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,9 +34,9 @@ func TestAdmitOIDC(t *testing.T) {
 	s.now = func() time.Time { return now }
 
 	var next Admission
-	var calls int
+	var calls atomic.Int32
 	signIn := s.AdmitOIDC(func(_ context.Context, id login.Identity) (Admission, error) {
-		calls++
+		calls.Add(1)
 		if id.Subject == "refused" {
 			return Admission{}, errRefused
 		}
@@ -89,8 +90,8 @@ func TestAdmitOIDC(t *testing.T) {
 	rec.take(t, now)
 
 	// The hook refuses: its error comes back and nothing is stored.
-	calls = 0
-	if _, err := as("refused"); !errors.Is(err, errRefused) || calls != 1 {
+	calls.Store(0)
+	if _, err := as("refused"); !errors.Is(err, errRefused) || calls.Load() != 1 {
 		t.Fatalf("refusal returned %v", err)
 	}
 	rec.expect(t, now, "login_failed/oidc/refused/")
@@ -116,6 +117,7 @@ func TestAdmitOIDC(t *testing.T) {
 	// Email equality never links accounts, and names stay unique.
 	_, err = s.CreateLocal(ctx, "alice", "alice@example.org", "admin", rand.Text())
 	check(t, err)
+	rec.take(t, now)
 	for _, a := range []Admission{
 		{Username: "x1", Email: "alice@example.org", Role: "member", Create: true},
 		{Username: "alice", Role: "member", Create: true},

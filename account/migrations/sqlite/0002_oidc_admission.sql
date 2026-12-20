@@ -5,6 +5,10 @@
 -- Accounts, passwords, links and sessions are kept, and so are application
 -- rows that reference authkit_users(id).
 --
+-- The rebuild keeps only the columns it knows, so the step refuses to run,
+-- before it changes anything, when it was already applied or when
+-- authkit_users has columns that the application added.
+--
 -- On a fresh install authkit_users is empty, so the rebuild cannot touch an
 -- application row, and the step runs like any other, even with foreign keys
 -- on. When authkit_users already has rows, apply it like this:
@@ -16,11 +20,22 @@
 --   3. BEGIN, apply this step, and run PRAGMA foreign_key_check. It must
 --      return no rows. Then COMMIT.
 --   4. Recreate those views and triggers, then PRAGMA foreign_keys=ON.
-CREATE TEMP TABLE IF NOT EXISTS authkit_migration_guard (
+DROP TABLE IF EXISTS temp.authkit_migration_guard;
+CREATE TEMP TABLE authkit_migration_guard (
+    applied INTEGER
+        CONSTRAINT "step 2 already applied" CHECK (applied = 0),
+    unknown_columns INTEGER
+        CONSTRAINT "authkit_users has columns this step would drop" CHECK (unknown_columns = 0),
     foreign_keys INTEGER
         CONSTRAINT "turn PRAGMA foreign_keys off before this step" CHECK (foreign_keys = 0)
 );
-INSERT INTO authkit_migration_guard SELECT foreign_keys FROM pragma_foreign_keys
+INSERT INTO authkit_migration_guard (applied)
+    SELECT COUNT(*) FROM pragma_table_xinfo('authkit_users') WHERE name = 'oidc_groups';
+INSERT INTO authkit_migration_guard (unknown_columns)
+    SELECT COUNT(*) FROM pragma_table_xinfo('authkit_users') WHERE name NOT IN ('id','username',
+        'email','role','disabled','revision','password_hash','issuer','subject','link_digest',
+        'link_kind','link_until','reset_after','oidc_groups');
+INSERT INTO authkit_migration_guard (foreign_keys) SELECT foreign_keys FROM pragma_foreign_keys
     WHERE EXISTS (SELECT 1 FROM authkit_users);
 DROP TABLE authkit_migration_guard;
 

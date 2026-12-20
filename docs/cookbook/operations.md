@@ -53,6 +53,8 @@ if err := tx.Commit(); err != nil {
 
 SQLite refuses to rename a table under a view or trigger that names it, so drop yours before the step and recreate them after. Without that, the step fails and changes nothing. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
 
+The SQLite rebuild keeps only the columns authkit defines. Before it changes anything, the step also refuses a second run (`step 2 already applied`) and a table to which your app added columns (`authkit_users has columns this step would drop`). Keep application data in your own tables, keyed by `authkit_users(id)`.
+
 ## Operating limits
 
 | Control | Built-in behavior |

@@ -7,7 +7,11 @@
 --
 -- The rebuild keeps only the columns it knows, so the step refuses to run,
 -- before it changes anything, when it was already applied or when
--- authkit_users has columns that the application added.
+-- authkit_users has columns that the application added. It also refuses
+-- application triggers and indexes on authkit_users, which would go with the
+-- old table. Views, and triggers on other tables, that name authkit_users
+-- make the step fail. Drop all of them before the step and recreate them
+-- after it.
 --
 -- On a fresh install authkit_users is empty, so the rebuild cannot touch an
 -- application row, and the step runs like any other, even with foreign keys
@@ -16,16 +20,18 @@
 --   1. On one connection, outside any transaction, run PRAGMA foreign_keys=OFF.
 --      With foreign keys on, dropping the old table would cascade into
 --      application tables. This step refuses to run in that case.
---   2. Drop application views and triggers that name authkit_users.
+--   2. Drop application views, triggers and indexes that name authkit_users.
 --   3. BEGIN, apply this step, and run PRAGMA foreign_key_check. It must
 --      return no rows. Then COMMIT.
---   4. Recreate those views and triggers, then PRAGMA foreign_keys=ON.
+--   4. Recreate them, then PRAGMA foreign_keys=ON.
 DROP TABLE IF EXISTS temp.authkit_migration_guard;
 CREATE TEMP TABLE authkit_migration_guard (
     applied INTEGER
         CONSTRAINT "step 2 already applied" CHECK (applied = 0),
     unknown_columns INTEGER
         CONSTRAINT "authkit_users has columns this step would drop" CHECK (unknown_columns = 0),
+    table_objects INTEGER
+        CONSTRAINT "drop triggers and indexes on authkit_users before this step" CHECK (table_objects = 0),
     foreign_keys INTEGER
         CONSTRAINT "turn PRAGMA foreign_keys off before this step" CHECK (foreign_keys = 0)
 );
@@ -35,6 +41,11 @@ INSERT INTO authkit_migration_guard (unknown_columns)
     SELECT COUNT(*) FROM pragma_table_xinfo('authkit_users') WHERE name NOT IN ('id','username',
         'email','role','disabled','revision','password_hash','issuer','subject','link_digest',
         'link_kind','link_until','reset_after','oidc_groups');
+INSERT INTO authkit_migration_guard (table_objects)
+    SELECT COUNT(*) FROM (SELECT type, tbl_name, sql FROM sqlite_schema
+        UNION ALL SELECT type, tbl_name, sql FROM sqlite_temp_schema)
+    WHERE type IN ('trigger','index') AND tbl_name = 'authkit_users' COLLATE NOCASE
+        AND sql IS NOT NULL;
 INSERT INTO authkit_migration_guard (foreign_keys) SELECT foreign_keys FROM pragma_foreign_keys
     WHERE EXISTS (SELECT 1 FROM authkit_users);
 DROP TABLE authkit_migration_guard;

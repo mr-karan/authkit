@@ -31,7 +31,7 @@ if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
     return err
 }
 defer conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON")
-// Drop your views and triggers that name authkit_users here.
+// Drop your views, triggers and indexes that name authkit_users here.
 tx, err := conn.BeginTx(ctx, nil)
 if err != nil {
     return err
@@ -48,10 +48,10 @@ if err != nil || broken != 0 {
 if err := tx.Commit(); err != nil {
     return err
 }
-// Recreate the views and triggers, and record the step.
+// Recreate them, and record the step.
 ```
 
-SQLite refuses to rename a table under a view or trigger that names it, so drop yours before the step and recreate them after. Without that, the step fails and changes nothing. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
+Views, and triggers on other tables, that name `authkit_users` make the step fail, because SQLite refuses to rename a table under them. Triggers and indexes on `authkit_users` itself would go with the old table, so the step refuses them with `drop triggers and indexes on authkit_users before this step`. Either way, the step changes nothing. Drop those objects before the step and recreate them after it, on a fresh install too. Your foreign keys need no change: they name `authkit_users` and point at the rebuilt table.
 
 The SQLite rebuild keeps only the columns authkit defines. Before it changes anything, the step also refuses a second run (`step 2 already applied`) and a table to which your app added columns (`authkit_users has columns this step would drop`). Keep application data in your own tables, keyed by `authkit_users(id)`.
 

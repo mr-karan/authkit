@@ -145,3 +145,35 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 		t.Fatal("application foreign key lost")
 	}
 }
+
+func TestAccountsReady(t *testing.T) {
+	ctx := t.Context()
+	if _, err := postgres.AccountsReady(ctx, nil); err == nil {
+		t.Fatal("accepted nil db")
+	}
+	db, _ := openIsolatedSchema(t)
+	ready, err := postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("empty schema reported ready")
+	}
+	_, err = db.Exec(postgres.AccountMigrations[0])
+	check(t, err)
+	ready, err = postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("step 1 only reported ready")
+	}
+	_, err = db.Exec(postgres.AccountMigrations[1])
+	check(t, err)
+	ready, err = postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if !ready {
+		t.Fatal("migrated schema reported not ready")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := postgres.AccountsReady(cancelled, db); err == nil {
+		t.Fatal("ignored cancelled context")
+	}
+}

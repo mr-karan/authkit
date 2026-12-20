@@ -4,7 +4,10 @@
 package sqlite
 
 import (
+	"context"
+	"database/sql"
 	"embed"
+	"errors"
 
 	"github.com/mr-karan/authkit/internal/sqlstore"
 )
@@ -25,4 +28,26 @@ var AttemptMigrations []string
 func init() {
 	AccountMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "account")
 	AttemptMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "attempt")
+}
+
+// AccountsReady reports whether AccountMigrations have been applied to db
+// (authkit_users, authkit_sessions, and step 2's oidc_groups column exist).
+func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
+	if db == nil {
+		return false, errors.New("sqlite: nil database")
+	}
+	var tables int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('authkit_users','authkit_sessions')`).Scan(&tables); err != nil {
+		return false, err
+	}
+	if tables != 2 {
+		return false, nil
+	}
+	var col int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info('authkit_users') WHERE name='oidc_groups'`).Scan(&col); err != nil {
+		return false, err
+	}
+	return col == 1, nil
 }

@@ -377,3 +377,35 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountsReady(t *testing.T) {
+	ctx := t.Context()
+	if _, err := sqlite.AccountsReady(ctx, nil); err == nil {
+		t.Fatal("accepted nil db")
+	}
+	db := sqliteDB(t, false)
+	ready, err := sqlite.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("empty db reported ready")
+	}
+	_, err = db.Exec(sqlite.AccountMigrations[0])
+	check(t, err)
+	ready, err = sqlite.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("step 1 only reported ready")
+	}
+	_, err = db.Exec(sqlite.AccountMigrations[1])
+	check(t, err)
+	ready, err = sqlite.AccountsReady(ctx, db)
+	check(t, err)
+	if !ready {
+		t.Fatal("migrated db reported not ready")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := sqlite.AccountsReady(cancelled, db); err == nil {
+		t.Fatal("ignored cancelled context")
+	}
+}

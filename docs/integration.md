@@ -38,7 +38,11 @@ if err := web.Begin(w, r, "work"); err != nil {
 }
 ```
 
-Begin reads the optional `next` query field. On success it sets a cookie and sends a 303. On failure the response is untouched. A missing, duplicate, malformed or unsafe destination falls back to the configured path. Return paths must be inside the configured prefix at a segment boundary. Safe query strings survive. Fragments are dropped.
+Begin reads the optional `next` query field. On success it sets a cookie and sends a 303. On failure the response is untouched. A missing, duplicate, malformed or unsafe destination falls back to the configured path. Return paths must be inside the configured prefix at a segment boundary. Safe query strings survive. Fragments are dropped. `login.ReturnPath(prefix, fallback, raw)` applies the same check to destinations in your own handlers.
+
+### Limit sign-in starts
+
+Each start writes a pending attempt. `loginhttp.New(client).WithStartLimit(perSecond, burst)` returns a `Web` whose `Begin` and start handler share one token bucket per process, across clients and providers. Over the limit, `Begin` returns a `*login.Failure` with `Kind: login.Limited` and `Reason: "rate_limited"` and writes nothing. The start handler also sets `Retry-After` before calling `failed`. Add an edge limit when several replicas share the load.
 
 ```go
 result, err := web.Finish(w, r, "work")
@@ -59,7 +63,7 @@ For another HTTP stack, use `login.Client.Begin` and `Finish` with `login.Reques
 
 ## Admit a verified identity
 
-Use `id.ExternalID()` as the account key. It contains the exact issuer and subject. Enforce uniqueness in the application. Decide separately how an existing account can be linked. Avoid automatic linking or admin promotion by email.
+Use `id.ExternalID()` as the account key. It contains the exact issuer and subject. Enforce uniqueness in the application. Decide separately how an existing account can be linked. Avoid automatic linking or admin promotion by email. With the optional account service, `accounts.AdmitOIDC(admit)` runs this decision as a hook and stores the result. See [the cookbook](cookbook/README.md#add-oidc-to-the-same-application).
 
 ```go
 email, ok := id.VerifiedEmail()
@@ -115,6 +119,6 @@ A matching callback spends its attempt before code exchange. A provider rejectio
 1. Register a separate HTTPS callback for every issuer. Enforce the public host and TLS at the server or trusted proxy. Authkit never constructs redirect URIs from incoming headers.
 2. If the proxy strips `/app` from `https://example.org/app/callback`, set `LocalCallbackPath: "/callback"`. Use a top-level GET callback. Form POST callbacks are unsupported.
 3. Use a distinct cookie prefix per app. `login` reserves only `__Host-<CookiePrefix>-oidc-<digest>` in production (and `dev-<CookiePrefix>-oidc-<digest>` when `AllowLoopbackHTTP` is enabled). Your application may safely name its own session cookie `__Host-<CookiePrefix>-session` (with `Secure`, `Path=/`, and no `Domain`, or `dev-<CookiePrefix>-session` over loopback HTTP) without colliding with login cookies or counting toward the four-pending-attempt limit. Production login cookies are host-only, Secure, HttpOnly, SameSite=Lax and scoped to `/`. Explicit `AllowLoopbackHTTP` permits HTTP only on localhost, 127.0.0.1 or [::1].
-4. Configure a hard store capacity and rate-limit starts. A browser presenting four pending login cookies cannot start a fifth. This check cannot limit clients that omit cookies or start concurrently.
+4. Configure a hard store capacity and rate-limit starts with `WithStartLimit` or at the edge. A browser presenting four pending login cookies cannot start a fifth. This check cannot limit clients that omit cookies or start concurrently.
 5. Create or rotate the authenticated session after admission. Protect mutations against CSRF. Implement local logout, account disablement, revocation and authorization in your app. RP-initiated IdP logout is permanently out of scope because authkit never retains raw ID tokens. See [the report example](application-access.md).
 6. Redact callback queries and cookies at the app, proxy and telemetry layers. Never log the authorization URL, attempt records, credential material or the full identity. Keep server clocks synchronized.

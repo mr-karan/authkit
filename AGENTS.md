@@ -15,9 +15,10 @@ Authkit supports OIDC and optional SQL-backed accounts for Go web apps. Read the
 
 - Put local account lifecycle, global role checks and session management in `account`. Both login methods must use the same session path. Leave object ownership, tenant membership and privileged administrative decisions in the application.
 - Keep `accountmail` optional. Use a synthetic inbox and a loopback TLS relay in tests. Never send real invitations or recovery messages from a test or demo.
-- Bind OIDC to the exact pre-provisioned issuer and subject. Email equality never links credentials. A reset cannot create a password for an OIDC or pending account.
+- Bind OIDC accounts to the exact issuer and subject, whether pre-provisioned or created through the application's admission hook. The application decides admission and role. The account service stores the decision and never derives a role itself. Email equality never links credentials. A reset cannot create a password for an OIDC or pending account.
 - Verify link digest, purpose, lifecycle state and expiry in the same conditional write that consumes the link. Password changes invalidate sessions in that write. Retain tests for concurrent redemption on both SQL engines.
-- Keep tokens out of queries, logs and errors. Preserve generic recovery responses, bounded hashing and queue limits, same-origin form checks and mandatory TLS for mail.
+- Keep tokens out of queries, logs, errors and audit events. Preserve generic recovery responses, bounded hashing and queue limits, same-origin form checks and mandatory TLS for mail.
+- Append schema changes as a new file in `account/migrations`. Never edit a released step.
 - Update the [demo](examples/accounts) and [operations guide](docs/cookbook/operations.md) when the defaults, tables or public HTTP contract change.
 
 ## Design a helper from a caller's problem

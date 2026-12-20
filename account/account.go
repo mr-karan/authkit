@@ -1,6 +1,7 @@
 // Package account provides optional SQL-backed accounts for Go web apps.
-// Use one service per application database. Each account is either local
-// (invitation and password) or pre-provisioned for an exact OIDC subject.
+// Use one service per application database. Each account is either local,
+// with a password, or bound to an exact OIDC issuer and subject, provisioned
+// ahead of time or created through the application's admission hook.
 package account
 
 import (

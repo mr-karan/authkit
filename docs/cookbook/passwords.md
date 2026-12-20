@@ -2,9 +2,13 @@
 
 [Cookbook](README.md) · [Working demo](../../examples/accounts) · [Operations](operations.md)
 
+## Set passwords without mail
+
+With `Passwords: true` and no `Mailer`, administrators manage passwords. `CreateLocal(ctx, username, email, role, password)` adds an active account and returns its ID. `SetPassword(ctx, id, password)` replaces a local password without the old one, cancels outstanding links and ends every session of the account. Both apply the policy below and return `account.ErrPassword` when it fails. Call them only from privileged code, such as [accountcli](../../accountcli). People change their own password at `/auth/change`. The invitation, forgot and reset forms need a mailer.
+
 ## Connect an SMTP relay
 
-Use [accountmail](../../accountmail/smtp.go) for plain-text delivery. Load credentials from your application's secret source and pass the sender to `account.Config.Mailer`. This example uses port 587 and mandatory STARTTLS.
+Use [accountmail](../../accountmail/smtp.go) for plain-text delivery. Load credentials from your application's secret source and pass the sender to `account.Config.Mailer` along with `Passwords: true`. This example uses port 587 and mandatory STARTTLS.
 
 ```go
 sender, err := accountmail.NewSMTP(
@@ -29,19 +33,19 @@ Passwords use [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password
 
 ## Use the forms or supply your own
 
-Mount `accounts.Routes()` at `/auth/`. Each form except logout has a GET page. POST from the same origin using `application/x-www-form-urlencoded`. Put fields in the body once, with no query parameters. Maximum body size is 8 KiB.
+Mount `accounts.Routes()` at `/auth/`. Each form has a GET page. POST from the same origin using `application/x-www-form-urlencoded`. Put fields in the body once, with no query parameters. Maximum body size is 8 KiB.
 
 | Action | POST path | Fields | Success |
 | --- | --- | --- | --- |
 | Send invitation | App route using `InviteHandler("viewer")` | `username`, `email` | 201 after relay acceptance |
 | Choose initial password | `/auth/invite` | `token`, `password` | 303 to login |
-| Sign in | `/auth/login` | `username`, `password` | 303 to `/` |
+| Sign in | `/auth/login` | `username`, `password`, optional `next` | 303 to the checked `next`, else `Fallback` |
 | Request reset | `/auth/forgot` | `email` | 202 with generic message |
 | Redeem reset | `/auth/reset` | `token`, `password` | 303 to login |
 | Change own password | `/auth/change` | `old`, `password` | 303 to login |
-| Sign out | `/auth/logout` | None | 303 to `/` |
+| Sign out | `/auth/logout` | None | 303 to `AfterLogout` |
 
-The forms are intentionally small. For a custom UI, use the same POST routes or call `SignInPassword`, `RequestReset`, `AcceptInvite`, `ResetPassword`, `ChangePassword` and `Logout` from your own handlers. When using methods directly, implement the same origin, rate, input-size and authorization checks. The built-in login redirect is fixed. If you add a destination to a custom handler, validate it against an app-owned allowlist.
+The built-in forms are intentionally small. To use your own templates, set `Config.Render`. It receives an `account.Page` for every form, form result and refusal, and keeps the routes, checks and redirects above. See [password and OIDC on one account store](README.md#password-and-oidc-on-one-account-store). You can also call `SignInPassword`, `RequestReset`, `AcceptInvite`, `ResetPassword`, `ChangePassword` and `Logout` from your own handlers. Then wrap them in `accounts.Protect` and implement the same rate, input-size and authorization checks. Check any destination with `login.ReturnPath`.
 
 ## How links work
 

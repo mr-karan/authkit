@@ -37,7 +37,7 @@ return login.New(ctx, cfg, store)
 
 - Use one capacity and consistent provider configuration across replicas. Keep clocks synchronized. A configuration change can invalidate in-flight attempts. Offer a fresh sign-in on `config_changed`.
 - All stores reject expired attempts even if cleanup has not run. Starts reclaim expired space. To remove old SQL records during quiet periods, call `removed, err := store.Purge(ctx, time.Now())` from an existing scheduled job, for example every five minutes. Monitor errors and counts without recording row values.
-- Rate-limit starts at the application or trusted edge. Four pending cookies per browser provide a usability limit. The hard store cap protects against clients that omit cookies.
+- Rate-limit starts with `WithStartLimit` or at a trusted edge. Four pending cookies per browser provide a usability limit. The hard store cap protects against clients that omit cookies.
 - During a rollout or rollback, keep the old callback and store available for outstanding attempts or have users restart sign-in. Retire unused tables through your own migration process.
 
 ## Writing another store

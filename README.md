@@ -18,8 +18,8 @@ Use OpenID Connect with your own user store and sessions, or start with built-in
 | What you need | Packages | How it works |
 | --- | --- | --- |
 | **Independent OIDC** | [`login`](login), [`loginhttp`](loginhttp), [`attempt`](attempt) | Keep your existing users, sessions and permissions. Authkit verifies the browser callback and returns a verified identity to your code. |
-| **SQL-backed accounts** | [`account`](account), [`accountmail`](accountmail) | Use SQLite or PostgreSQL for accounts, Argon2id password hashes, browser sessions and app-wide roles. Plug in your own mailer or use the SMTP adapter. |
-| **Both login methods** | [`loginhttp`](loginhttp), [`account`](account) | [Connect OIDC to accounts](docs/cookbook/README.md#add-oidc-to-the-same-application) for shared session and permission checks. Each account uses one login method. |
+| **SQL-backed accounts** | [`account`](account), [`accountcli`](accountcli), [`accountmail`](accountmail) | Use SQLite or PostgreSQL for accounts, Argon2id password hashes, browser sessions and app-wide roles. Set passwords from your app's command line, or plug in a mailer for invitations and recovery. |
+| **Both login methods** | [`loginhttp`](loginhttp), [`account`](account) | [Put password and OIDC accounts in one store](docs/cookbook/README.md#password-and-oidc-on-one-account-store) with shared sessions and permission checks. Your app decides who an OIDC identity may sign in as. Each account uses one login method. |
 
 The OIDC packages never import `account`, `accountmail`, SQL drivers or session managers.
 
@@ -113,7 +113,7 @@ Both handlers use `net/http`. To integrate with existing routes, custom error pa
 go get github.com/mr-karan/authkit/account@latest
 ```
 
-Apply [account/schema.sql](account/schema.sql) (also exported as `account.Schema`) through your application's migration process. It creates `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
+Apply the steps in `account.Migrations` in order through your application's migration process, and record how many ran. Later releases only append steps. The same SQL is in [account/migrations](account/migrations). It creates `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Your program owns the `*sql.DB` and driver.
 
 ```go
 package web
@@ -131,7 +131,8 @@ func MountAccounts(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
         DB:         db,
         Origin:     "https://reports.example.org",
         CookieName: "reports",
-        Mailer:     mail,
+        Passwords:  true,
+        Mailer:     mail, // nil without a relay
         OnError:    onError,
         Roles: map[string][]string{
             "viewer": {"reports.read"},
@@ -151,15 +152,16 @@ func MountAccounts(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
 }
 ```
 
-Call `accounts.Close()` after HTTP shutdown and before closing the database. Pass an [SMTP relay](docs/cookbook/passwords.md#connect-an-smtp-relay) from [`accountmail`](accountmail) for password invitations and recovery, or leave `Mailer` nil for OIDC-only sessions.
+Call `accounts.Close()` after HTTP shutdown and before closing the database. `Passwords` enables password sign-in. Create accounts and set passwords with [`accountcli`](accountcli) or `accounts.CreateLocal`, with no mail server. Pass an [SMTP relay](docs/cookbook/passwords.md#connect-an-smtp-relay) from [`accountmail`](accountmail) to add email invitations and recovery. Leave both unset for OIDC-only sessions.
 
-To enable both methods, pre-provision OIDC subjects with `accounts.ProvisionOIDC` and pass `accounts.SignInOIDC` as the `signIn` argument to `Mount` above. The password form stays at `/auth/login` and SSO starts at `/auth/sso`. See the [account cookbook](docs/cookbook) to bootstrap the first admin and [connect both login methods](docs/cookbook/README.md#add-oidc-to-the-same-application).
+To add OIDC, pass `accounts.AdmitOIDC(admit)` as the `signIn` argument to `Mount` above. Your `admit` function decides whether a verified identity may sign in, under which username and with which role. The account service creates the account on first sign-in, refreshes its email, groups and role at each sign-in, and starts the same kind of session as a password login. The password form stays at `/auth/login` and SSO starts at `/auth/sso`. Supply `Config.Render` to show both on one page. See the [account cookbook](docs/cookbook) to bootstrap the first admin and [put both login methods on one account store](docs/cookbook/README.md#password-and-oidc-on-one-account-store).
 
 ## Packages
 
 | Package | Use it for |
 | --- | --- |
-| [`account`](account) | Optional local and OIDC accounts, invites, password resets, browser sessions and app-wide roles. |
+| [`account`](account) | Optional local and OIDC accounts, invites, password resets, browser sessions, app-wide roles and audit events. |
+| [`accountcli`](accountcli) | Account administration commands (`add`, `passwd`, `role`, `disable`, `list` and more) to mount as a subcommand of your app. |
 | [`accountmail`](accountmail) | Plain-text account email delivery over mandatory TLS SMTP. |
 | [`login`](login) | Provider configuration, OIDC authorization code flow, verified claims and failure classification. |
 | [`loginhttp`](loginhttp) | Standard `net/http` handlers and direct `Begin` and `Finish` integration. |
@@ -171,7 +173,7 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 ## Scope
 
 - **Per-app browser authentication.** Authkit verifies OIDC callbacks and optionally manages local accounts, browser sessions and global roles for one application database.
-- **Application-owned authorization.** Resource ownership, workspace or tenant membership, account linking policies and last-admin safeguards belong in your app. See [protecting a report after sign-in](docs/application-access.md).
+- **Application-owned authorization.** Resource ownership, workspace or tenant membership, account linking policies and last-admin safeguards belong in your app. For OIDC accounts, your app decides who is admitted and which role a provider's email or groups grant. Authkit stores that decision and the groups snapshot, and never assigns a role on its own. See [protecting a report after sign-in](docs/application-access.md).
 - **No OAuth server, bearer middleware or RP-initiated logout.** Authkit never retains or exposes upstream ID or access tokens. CLI and API token issuance belong in your application (see [CLI and API access](docs/cli.md)). RP-initiated IdP logout (including `id_token_hint`, front-channel and back-channel logout) is permanently out of scope; applications destroy their own local session on logout.
 - **Built-in account boundaries.** The optional `account` service manages one global role per account in its own schema. Per-team, per-tenant and multi-role models, public self-registration, MFA, passkeys, multiple external identities per account and durable mail retries are permanently out of scope for `account`. Applications with per-team roles or their own database schema should compose [`login`](login), [`loginhttp`](loginhttp) and [`attempt`](attempt) directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
 
@@ -179,7 +181,7 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 
 - **Pick durable storage for multiple replicas.** One process can use `attempt.NewMemory` if losing unfinished OIDC logins on restart is acceptable. Multiple replicas need a shared [SQL attempt store](docs/storage.md). Authkit never applies migrations.
 - **Lock down origin, TLS and headers.** Serve over HTTPS, enforce the public host at the edge, use a distinct cookie prefix or cookie name per app and preserve the browser `Origin` header on unsafe methods.
-- **Rate-limit and clean up.** Rate-limit login starts at the edge or proxy. Schedule `store.Purge` for SQL attempt stores and `accounts.Purge` for the account service.
+- **Rate-limit and clean up.** Rate-limit OIDC starts with `loginhttp`'s `WithStartLimit`, and at the edge when several replicas share the load. Schedule `store.Purge` for SQL attempt stores and `accounts.Purge` for the account service.
 - **Keep secrets out of telemetry.** Exclude callback queries, cookies, request bodies, reset URLs and mail bodies from logs, traces and error reports.
 - **Review the checklists.** Follow the [OIDC deployment checklist](docs/integration.md#deployment-checklist) for reverse proxies, claim provenance and session rotation, and the [account deployment checklist](docs/cookbook/operations.md) for limits, monitoring and rollout.
 
@@ -187,7 +189,7 @@ The OIDC protocol layer builds on [go-oidc](https://github.com/coreos/go-oidc) a
 
 | Guide | Covers |
 | --- | --- |
-| [Account cookbook](docs/cookbook) | Mounting `account`, bootstrapping the first admin and adding OIDC to the same app. |
+| [Account cookbook](docs/cookbook) | Mounting `account`, bootstrapping the first admin, and password and OIDC accounts in one store with your own pages. |
 | [Passwords and email](docs/cookbook/passwords.md) | TLS SMTP setup, Argon2id policy, built-in forms and link redemption. |
 | [Sessions and permissions](docs/cookbook/access.md) | Route guards, resource ownership queries, cookie rules and revocation. |
 | [Account operations](docs/cookbook/operations.md) | Rate limits, monitoring, rollout, rollback and service boundaries. |

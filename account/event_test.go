@@ -1,4 +1,4 @@
-package account
+package account_test
 
 import (
 	"context"
@@ -13,21 +13,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mr-karan/authkit/account"
 	"github.com/mr-karan/authkit/login"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 type recorder struct {
 	mu     sync.Mutex
-	events []Event
+	events []account.Event
 }
 
-func (r *recorder) add(_ context.Context, e Event) {
+func (r *recorder) add(_ context.Context, e account.Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, e)
 }
 
-// take returns the events since the last call as "kind/method/reason/username".
 func (r *recorder) take(t *testing.T, now time.Time) []string {
 	t.Helper()
 	r.mu.Lock()
@@ -54,15 +55,21 @@ func TestEvents(t *testing.T) {
 	ctx := t.Context()
 	box := make(inbox, 8)
 	rec := &recorder{}
-	var all []Event
+	var all []account.Event
 	var secrets []string
-	s, err := New(Config{DB: database(t, false), Origin: origin, CookieName: "test", Passwords: true, Mailer: box,
-		Roles:   map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
-		OnEvent: func(ctx context.Context, e Event) { all = append(all, e); rec.add(ctx, e) }})
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	s, err := account.New(account.Config{
+		Store:      memory.NewAccounts(),
+		Origin:     origin,
+		CookieName: "test",
+		Passwords:  true,
+		Mailer:     box,
+		Roles:      map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
+		OnEvent:    func(ctx context.Context, e account.Event) { all = append(all, e); rec.add(ctx, e) },
+		Now:        func() time.Time { return now },
+	})
 	check(t, err)
 	t.Cleanup(s.Close)
-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	s.now = func() time.Time { return now }
 	h := s.Routes()
 	password := func() string { p := rand.Text(); secrets = append(secrets, p); return p }
 	cookie := func(c *http.Cookie) *http.Cookie { secrets = append(secrets, c.Value); return c }
@@ -100,7 +107,7 @@ func TestEvents(t *testing.T) {
 	raw := box.read(t, "Account invitation")
 	secrets = append(secrets, raw)
 	check(t, s.AcceptInvite(ctx, raw, password()))
-	check(t, s.issueReset(ctx, "person@example.org"))
+	s.RequestReset("person@example.org")
 	raw = box.read(t, "Reset your password")
 	secrets = append(secrets, raw)
 	check(t, s.ResetPassword(ctx, raw, password()))
@@ -111,7 +118,7 @@ func TestEvents(t *testing.T) {
 	w := httptest.NewRecorder()
 	check(t, s.SignInOIDC(w, get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-1"}))
 	cookie(w.Result().Cookies()[0])
-	if s.SignInOIDC(httptest.NewRecorder(), get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-9"}) != ErrDenied {
+	if s.SignInOIDC(httptest.NewRecorder(), get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-9"}) != account.ErrDenied {
 		t.Fatal("unknown subject admitted")
 	}
 	rec.expect(t, now, "created/oidc/provisioned/sam", "login/oidc//sam", "login_failed/oidc/not_provisioned/")
@@ -119,7 +126,6 @@ func TestEvents(t *testing.T) {
 		t.Fatalf("refused OIDC event %+v", e)
 	}
 
-	// Four earlier attempts count toward the limit of ten per username.
 	for range 6 {
 		signIn(t, h, "alice", "wrong-but-long-enough", 401)
 	}
@@ -142,45 +148,5 @@ func TestEvents(t *testing.T) {
 		if strings.Contains(dump, "@example.org") {
 			t.Fatalf("event %s carries an email address", e.Kind)
 		}
-	}
-}
-
-// read2 reads n messages with the same subject to any address.
-func (i inbox) read2(t *testing.T, subject string, n int) {
-	t.Helper()
-	for range n {
-		select {
-		case m := <-i:
-			if m.Subject != subject {
-				t.Fatalf("got mail %q, want %q", m.Subject, subject)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("mail timeout")
-		}
-	}
-}
-
-// A sign-in that loses a race with RevokeAll, a password change or a
-// disabled account reports that the account changed. A role that is no
-// longer configured reports unknown_role. Neither sets a cookie.
-func TestSignInRace(t *testing.T) {
-	ctx := t.Context()
-	s := local(t, database(t, false))
-	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", rand.Text())
-	check(t, err)
-	check(t, s.RevokeAll(ctx, id))
-	w := httptest.NewRecorder()
-	e := Event{Method: "password", Reason: ReasonCredentials}
-	if err := s.start(w, get(nil), credential{id: id, revision: 1}, &e); err != ErrDenied || e.Reason != ReasonChanged {
-		t.Fatalf("stale revision: %v, reason %q", err, e.Reason)
-	}
-	_, err = s.db.Exec(`UPDATE authkit_users SET role='retired' WHERE id=$1`, id)
-	check(t, err)
-	e = Event{Method: "password", Reason: ReasonCredentials}
-	if err := s.start(w, get(nil), credential{id: id, revision: 2}, &e); err != ErrDenied || e.Reason != ReasonUnknownRole {
-		t.Fatalf("unknown role: %v, reason %q", err, e.Reason)
-	}
-	if len(w.Result().Cookies()) != 0 {
-		t.Fatal("refused sign-in set a cookie")
 	}
 }

@@ -1,19 +1,148 @@
 package account
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/mr-karan/authkit/login"
 )
 
+type stubStore struct {
+	users    map[string]StoredUser
+	sessions map[string]Session
+}
+
+func newStub() *stubStore {
+	return &stubStore{users: map[string]StoredUser{}, sessions: map[string]Session{}}
+}
+
+func (s *stubStore) Create(_ context.Context, u StoredUser) error {
+	s.users[u.ID] = u
+	return nil
+}
+func (s *stubStore) GetByID(_ context.Context, id string) (StoredUser, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return StoredUser{}, ErrNotFound
+	}
+	return u, nil
+}
+func (s *stubStore) GetByUsername(_ context.Context, username string) (StoredUser, error) {
+	for _, u := range s.users {
+		if u.Username == username {
+			return u, nil
+		}
+	}
+	return StoredUser{}, ErrNotFound
+}
+func (s *stubStore) GetByOIDC(_ context.Context, issuer, subject string) (StoredUser, error) {
+	for _, u := range s.users {
+		if u.Issuer == issuer && u.Subject == subject {
+			return u, nil
+		}
+	}
+	return StoredUser{}, ErrNotFound
+}
+func (s *stubStore) List(context.Context) ([]StoredUser, error) { return nil, nil }
+func (s *stubStore) UpdateOIDC(_ context.Context, id, email, role string, groups []string) (int64, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	u.Email, u.Role, u.Groups = email, role, groups
+	s.users[id] = u
+	return u.Revision, nil
+}
+func (s *stubStore) SetRole(_ context.Context, id, role string) (string, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return "", ErrNotFound
+	}
+	u.Role = role
+	s.users[id] = u
+	return u.Username, nil
+}
+func (s *stubStore) SetDisabled(_ context.Context, id string, disabled bool) (string, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return "", ErrNotFound
+	}
+	u.Disabled = disabled
+	if disabled {
+		u.Revision++
+	}
+	s.users[id] = u
+	return u.Username, nil
+}
+func (s *stubStore) BumpRevision(_ context.Context, id string) (string, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return "", ErrNotFound
+	}
+	u.Revision++
+	s.users[id] = u
+	return u.Username, nil
+}
+func (s *stubStore) SetPassword(_ context.Context, id, hash string, expect int64) (string, string, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return "", "", ErrNotFound
+	}
+	if expect > 0 && u.Revision != expect {
+		return "", "", ErrNotFound
+	}
+	u.PasswordHash = hash
+	u.Revision++
+	s.users[id] = u
+	return u.Username, u.Email, nil
+}
+func (s *stubStore) Delete(_ context.Context, id string) (string, error) {
+	u, ok := s.users[id]
+	if !ok {
+		return "", ErrNotFound
+	}
+	delete(s.users, id)
+	return u.Username, nil
+}
+func (s *stubStore) CreateSession(_ context.Context, sess Session) error {
+	s.sessions[sess.Digest] = sess
+	return nil
+}
+func (s *stubStore) GetSession(_ context.Context, digest string, now time.Time) (Session, error) {
+	sess, ok := s.sessions[digest]
+	if !ok || !sess.Expires.After(now) {
+		return Session{}, ErrNotFound
+	}
+	return sess, nil
+}
+func (s *stubStore) DeleteSession(_ context.Context, digest string) (string, error) {
+	sess, ok := s.sessions[digest]
+	if !ok {
+		return "", ErrNotFound
+	}
+	delete(s.sessions, digest)
+	return sess.UserID, nil
+}
+func (s *stubStore) DeleteUserSessions(_ context.Context, userID string) error {
+	for d, sess := range s.sessions {
+		if sess.UserID == userID {
+			delete(s.sessions, d)
+		}
+	}
+	return nil
+}
+func (s *stubStore) PurgeSessions(context.Context, time.Time) error { return nil }
+
 func TestDevelopmentOrigins(t *testing.T) {
-	db := database(t, false)
+	st := newStub()
 	roles := map[string][]string{"member": {}}
 	for _, o := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080", "http://localhost"} {
-		if _, err := New(Config{DB: db, Origin: o, CookieName: "app", Roles: roles}); err == nil {
+		if _, err := New(Config{Store: st, Origin: o, CookieName: "app", Roles: roles}); err == nil {
 			t.Fatalf("%s accepted without Development", o)
 		}
-		s, err := New(Config{DB: db, Origin: o, CookieName: "app", Roles: roles, Development: true})
+		s, err := New(Config{Store: st, Origin: o, CookieName: "app", Roles: roles, Development: true})
 		if err != nil {
 			t.Fatalf("%s refused: %v", o, err)
 		}
@@ -22,46 +151,93 @@ func TestDevelopmentOrigins(t *testing.T) {
 		}
 	}
 	for _, o := range []string{"http://example.org", "http://127.0.0.2:8080", "http://localhost.example.org", "http://[::2]:8080", "http://LOCALHOST:8080", "http://localhost:80"} {
-		if _, err := New(Config{DB: db, Origin: o, CookieName: "app", Roles: roles, Development: true}); err == nil {
+		if _, err := New(Config{Store: st, Origin: o, CookieName: "app", Roles: roles, Development: true}); err == nil {
 			t.Fatalf("%s accepted", o)
 		}
 	}
 }
 
 func TestSessionLifetime(t *testing.T) {
-	db := database(t, false)
+	const origin = "https://app.example"
+	st := newStub()
 	roles := map[string][]string{"member": {}}
 	for _, bad := range []time.Duration{-time.Hour, time.Second, 31 * 24 * time.Hour} {
-		if _, err := New(Config{DB: db, Origin: origin, CookieName: "app", Roles: roles, SessionLifetime: bad}); err == nil {
+		if _, err := New(Config{Store: st, Origin: origin, CookieName: "app", Roles: roles, SessionLifetime: bad}); err == nil {
 			t.Fatalf("lifetime %v accepted", bad)
 		}
 	}
-	s, err := New(Config{DB: db, Origin: origin, CookieName: "app", Roles: roles, SessionLifetime: time.Hour})
-	check(t, err)
-	now := time.Now()
-	s.now = func() time.Time { return now }
-	check(t, s.ProvisionOIDC(t.Context(), "sam", "sam@example.org", "member", oidcID("s-1")))
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	s, err := New(Config{Store: st, Origin: origin, CookieName: "app", Roles: roles, SessionLifetime: time.Hour, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ProvisionOIDC(t.Context(), "sam", "sam@example.org", "member", login.ExternalID{Issuer: "https://idp.example", Subject: "s-1"}); err != nil {
+		t.Fatal(err)
+	}
 	id, err := s.LookupID(t.Context(), "sam")
-	check(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", origin+"/", nil)
 	w := httptest.NewRecorder()
-	check(t, s.start(w, get(nil), credential{id: id, revision: 1}, &Event{}))
+	if err := s.start(w, req, credential{id: id, revision: 1}, &Event{}); err != nil {
+		t.Fatal(err)
+	}
 	ck := w.Result().Cookies()[0]
 	if ck.MaxAge != 3600 {
 		t.Fatalf("cookie MaxAge %d, want 3600", ck.MaxAge)
 	}
+	req.AddCookie(ck)
 	now = now.Add(59 * time.Minute)
-	_, err = s.Authenticate(get(ck))
-	check(t, err)
+	if _, err := s.Authenticate(req); err != nil {
+		t.Fatal(err)
+	}
 	now = now.Add(2 * time.Minute)
-	if _, err := s.Authenticate(get(ck)); err != ErrDenied {
+	if _, err := s.Authenticate(req); err != ErrDenied {
 		t.Fatal("session outlived its lifetime")
 	}
 
-	def, err := New(Config{DB: db, Origin: origin, CookieName: "app", Roles: roles})
-	check(t, err)
+	def, err := New(Config{Store: st, Origin: origin, CookieName: "app", Roles: roles})
+	if err != nil {
+		t.Fatal(err)
+	}
 	w = httptest.NewRecorder()
-	check(t, def.start(w, get(nil), credential{id: id, revision: 1}, &Event{}))
+	if err := def.start(w, httptest.NewRequest("GET", origin+"/", nil), credential{id: id, revision: 1}, &Event{}); err != nil {
+		t.Fatal(err)
+	}
 	if got := w.Result().Cookies()[0].MaxAge; got != 8*3600 {
 		t.Fatalf("default MaxAge %d, want 8h", got)
+	}
+}
+
+func TestSignInRace(t *testing.T) {
+	const origin = "https://app.example"
+	ctx := t.Context()
+	st := newStub()
+	s, err := New(Config{Store: st, Origin: origin, CookieName: "test", Passwords: true, Roles: map[string][]string{"member": {"view"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", "long-enough-password-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeAll(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	e := Event{Method: "password", Reason: ReasonCredentials}
+	if err := s.start(w, httptest.NewRequest("GET", origin+"/", nil), credential{id: id, revision: 1}, &e); err != ErrDenied || e.Reason != ReasonChanged {
+		t.Fatalf("stale revision: %v, reason %q", err, e.Reason)
+	}
+	u := st.users[id]
+	u.Role = "retired"
+	st.users[id] = u
+	e = Event{Method: "password", Reason: ReasonCredentials}
+	if err := s.start(w, httptest.NewRequest("GET", origin+"/", nil), credential{id: id, revision: 2}, &e); err != ErrDenied || e.Reason != ReasonUnknownRole {
+		t.Fatalf("unknown role: %v, reason %q", err, e.Reason)
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("refused sign-in set a cookie")
 	}
 }

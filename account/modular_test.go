@@ -1,0 +1,272 @@
+package account_test
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/store/memory"
+)
+
+func TestSplitStoresInstantRevocationAndRace(t *testing.T) {
+	ctx := t.Context()
+	users := memory.NewAccounts()
+	sessions := memory.NewAccounts()
+
+	s, err := account.New(account.Config{
+		Store:      users,
+		Sessions:   sessions, // separate instance disables single-store fast paths
+		Origin:     origin,
+		CookieName: "split",
+		Passwords:  true,
+		Roles:      map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	pw := rand.Text()
+	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", pw)
+	check(t, err)
+
+	ck := signIn(t, s.Routes(), "alice", pw, http.StatusSeeOther)
+	if _, err := s.Authenticate(get(ck)); err != nil {
+		t.Fatalf("split Authenticate failed: %v", err)
+	}
+
+	// Revocation bumps user revision in users store; Authenticate must reject immediately.
+	check(t, s.RevokeAll(ctx, id))
+	if _, err := s.Authenticate(get(ck)); !errors.Is(err, account.ErrDenied) {
+		t.Fatalf("session survived split RevokeAll: %v", err)
+	}
+
+	// Delete clears sessions from the separate session store.
+	ck = signIn(t, s.Routes(), "alice", pw, http.StatusSeeOther)
+	check(t, s.Delete(ctx, id))
+	if _, err := s.Authenticate(get(ck)); !errors.Is(err, account.ErrDenied) {
+		t.Fatalf("session survived split Delete: %v", err)
+	}
+}
+
+func TestArgon2idRollingUpgradeAndConcurrency(t *testing.T) {
+	ctx := t.Context()
+	low, err := account.NewArgon2id(account.Argon2idConfig{Memory: 16 * 1024, Iterations: 1, Parallelism: 1, MaxConcurrent: 2})
+	check(t, err)
+	high, err := account.NewArgon2id(account.Argon2idConfig{Memory: 32 * 1024, Iterations: 1, Parallelism: 1, MaxMemory: 32 * 1024, MaxConcurrent: 1})
+	check(t, err)
+	strict, err := account.NewArgon2id(account.Argon2idConfig{Memory: 16 * 1024, Iterations: 1, Parallelism: 1, MaxMemory: 16 * 1024})
+	check(t, err)
+
+	oldHash, err := low.Hash(ctx, "super-long-secret-password")
+	check(t, err)
+	ok, err := high.Verify(ctx, "super-long-secret-password", oldHash)
+	if err != nil || !ok {
+		t.Fatalf("rolling upgrade verify failed: ok=%v err=%v", ok, err)
+	}
+	newHash, err := high.Hash(ctx, "super-long-secret-password")
+	check(t, err)
+	if _, err := strict.Verify(ctx, "super-long-secret-password", newHash); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("expected MaxMemory refusal, got %v", err)
+	}
+	if _, err := account.NewArgon2id(account.Argon2idConfig{Memory: 32 * 1024, MaxMemory: 16 * 1024}); err == nil {
+		t.Fatal("accepted MaxMemory < Memory")
+	}
+
+	// Verify bounded concurrency returns ErrUnavailable when full.
+	big, err := account.NewArgon2id(account.Argon2idConfig{Memory: 64 * 1024, Iterations: 3, Parallelism: 1, MaxConcurrent: 1})
+	check(t, err)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			_, herr := big.Hash(ctx, "super-long-secret-password")
+			errs <- herr
+		})
+	}
+	wg.Wait()
+	close(errs)
+	var sawUnavailable bool
+	for e := range errs {
+		if errors.Is(e, account.ErrUnavailable) {
+			sawUnavailable = true
+		} else if e != nil {
+			t.Fatalf("unexpected hasher error: %v", e)
+		}
+	}
+	if !sawUnavailable {
+		t.Fatal("expected concurrency cap to return ErrUnavailable")
+	}
+}
+
+type failLimiter struct{}
+
+func (failLimiter) Allow(context.Context, string, int, time.Duration) (bool, time.Duration, error) {
+	return false, 0, errors.New("limiter outage")
+}
+
+func TestModularConfigOptions(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewAccounts()
+	box := make(inbox, 8)
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	seq := 0
+	var lastMail account.MailData
+
+	s, err := account.New(account.Config{
+		Store:             st,
+		Origin:            origin,
+		CookieName:        "mod",
+		BasePath:          "/console/auth",
+		Passwords:         true,
+		MinPasswordLength: 10,
+		Mailer:            box,
+		InviteTTL:         48 * time.Hour,
+		ResetTTL:          15 * time.Minute,
+		ResetCooldown:     2 * time.Minute,
+		Now:               func() time.Time { return now },
+		NewID: func() string {
+			seq++
+			return fmt.Sprintf("usr_%d", seq)
+		},
+		ClientKey: func(r *http.Request) string { return r.Header.Get("X-Test-Client") },
+		Limits: account.RateLimits{
+			Window:           30 * time.Second,
+			FormPerClient:    2,
+			LoginPerUsername: 2,
+			ForgotPerClient:  1,
+		},
+		FormatMail: func(d account.MailData) account.Message {
+			lastMail = d
+			if strings.Contains(fmt.Sprintf("%v %#v", d, d), "#") {
+				t.Error("MailData leaked link token")
+			}
+			if _, err := json.Marshal(d); err == nil {
+				t.Error("MailData allowed JSON marshaling")
+			}
+			return account.Message{To: d.To, Subject: string(d.Kind), Body: "LINK=" + d.Link}
+		},
+		Render: func(w http.ResponseWriter, r *http.Request, p account.Page) {
+			if p.Kind == account.PageLogin && p.Status == http.StatusOK {
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, "CUSTOM_LOGIN")
+				return
+			}
+			account.DefaultRender(w, r, p)
+		},
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	// Custom NewID and FormatMail + BasePath + InviteTTL.
+	check(t, s.Invite(ctx, "bob", "bob@example.org", "member"))
+	m := <-box
+	if !strings.HasPrefix(m.Body, "LINK="+origin+"/console/auth/invite#") {
+		t.Fatalf("unexpected mail body prefix: %q", m.Body)
+	}
+	if lastMail.TTL != 48*time.Hour {
+		t.Fatalf("InviteTTL=%v, want 48h", lastMail.TTL)
+	}
+	bob, err := st.GetByUsername(ctx, "bob")
+	check(t, err)
+	if bob.ID != "usr_1" {
+		t.Fatalf("custom NewID got %q, want usr_1", bob.ID)
+	}
+
+	// Custom MinPasswordLength allows 10 chars and rejects 9.
+	rawTok := strings.TrimPrefix(m.Body, "LINK="+origin+"/console/auth/invite#")
+	if err := s.AcceptInvite(ctx, rawTok, "123456789"); !errors.Is(err, account.ErrPassword) {
+		t.Fatalf("9-char password got %v, want ErrPassword", err)
+	}
+	check(t, s.AcceptInvite(ctx, rawTok, "1234567890"))
+
+	// DefaultRender uses BasePath and MinPasswordLength.
+	h := s.Routes()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", origin+"/console/auth/login", nil))
+	if w.Body.String() != "CUSTOM_LOGIN" {
+		t.Fatalf("custom login render got %q", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	s.Handler(account.PageLogout).ServeHTTP(w, httptest.NewRequest("GET", origin+"/console/auth/logout", nil))
+	if !strings.Contains(w.Body.String(), `action="/console/auth/logout"`) {
+		t.Fatalf("logout action missing BasePath: %s", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	s.Handler(account.PageReset).ServeHTTP(w, httptest.NewRequest("GET", origin+"/console/auth/reset", nil))
+	if !strings.Contains(w.Body.String(), `minlength="10"`) {
+		t.Fatalf("reset minlength missing: %s", w.Body.String())
+	}
+
+	// ClientKey + custom RateLimits + Retry-After.
+	attemptLogin := func(client, user string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", origin+"/console/auth/login", strings.NewReader(url.Values{"username": {user}, "password": {"wrong-password"}}.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-Test-Client", client)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+	for i := range 2 {
+		if rec := attemptLogin("c1", fmt.Sprintf("u1-%d", i)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("c1 got %d", rec.Code)
+		}
+	}
+	if rec := attemptLogin("c1", "u1-2"); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "30" {
+		t.Fatalf("c1 throttled: code=%d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if rec := attemptLogin("c2", "u2-0"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("c2 should be independent, got %d", rec.Code)
+	}
+
+	// Rate limiter errors fail closed with 503.
+	broken, err := account.New(account.Config{
+		Store:       st,
+		Origin:      origin,
+		CookieName:  "mod",
+		Passwords:   true,
+		RateLimiter: failLimiter{},
+		Roles:       map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", origin+"/auth/login", strings.NewReader(url.Values{"username": {"bob"}, "password": {"1234567890"}}.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", origin)
+	broken.Routes().ServeHTTP(rec, r)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("limiter error got %d, want 503", rec.Code)
+	}
+}
+
+func TestInvalidModularConfig(t *testing.T) {
+	st := memory.NewAccounts()
+	roles := map[string][]string{"member": {}}
+	for _, cfg := range []account.Config{
+		{BasePath: "/"},
+		{BasePath: "auth"},
+		{BasePath: "/auth/"},
+		{BasePath: "/auth?x=1"},
+		{MinPasswordLength: 7},
+		{MinPasswordLength: 1025},
+		{InviteTTL: -time.Minute},
+		{ResetTTL: -time.Minute},
+		{ResetCooldown: -time.Minute},
+		{Limits: account.RateLimits{Window: -time.Second}},
+	} {
+		cfg.Store, cfg.Origin, cfg.CookieName, cfg.Roles = st, origin, "app", roles
+		if _, err := account.New(cfg); err == nil {
+			t.Fatalf("accepted invalid config %+v", cfg)
+		}
+	}
+}

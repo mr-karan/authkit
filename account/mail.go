@@ -2,8 +2,8 @@ package account
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -17,10 +17,87 @@ func (Message) String() string               { return "[private account mail]" }
 func (Message) GoString() string             { return "[private account mail]" }
 func (Message) MarshalJSON() ([]byte, error) { return nil, errors.New("account: private mail") }
 
+// MailKind identifies an account email template.
+type MailKind string
+
+const (
+	MailInvite          MailKind = "invite"
+	MailReset           MailKind = "reset"
+	MailPasswordChanged MailKind = "password_changed"
+)
+
+// MailData supplies fields for Config.FormatMail. Link is empty for
+// MailPasswordChanged and redacted by String, GoString, and MarshalJSON.
+type MailData struct {
+	Kind     MailKind
+	To       string
+	Username string
+	Origin   string
+	Link     string // contains a one-time token in the URL fragment
+	TTL      time.Duration
+}
+
+func (MailData) String() string               { return "[private account mail data]" }
+func (MailData) GoString() string             { return "[private account mail data]" }
+func (MailData) MarshalJSON() ([]byte, error) { return nil, errors.New("account: private mail data") }
+
 // Mailer delivers a message to exactly one recipient. Implementations must be
 // concurrency safe and honor cancellation. Only ErrDelivery reaches a caller.
 type Mailer interface {
 	Send(context.Context, Message) error
+}
+
+func formatDuration(d time.Duration) string {
+	switch {
+	case d%(24*time.Hour) == 0:
+		days := int(d / (24 * time.Hour))
+		if days == 1 {
+			return "1 day"
+		}
+		return fmt.Sprintf("%d days", days)
+	case d%time.Hour == 0:
+		hours := int(d / time.Hour)
+		if hours == 1 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", hours)
+	case d%time.Minute == 0:
+		mins := int(d / time.Minute)
+		if mins == 1 {
+			return "1 minute"
+		}
+		return fmt.Sprintf("%d minutes", mins)
+	default:
+		return d.String()
+	}
+}
+
+func defaultFormatMail(d MailData) Message {
+	switch d.Kind {
+	case MailInvite:
+		return Message{
+			To:      d.To,
+			Subject: "Account invitation",
+			Body: "You have been invited to " + d.Origin + " as " + d.Username +
+				". Choose a password within " + formatDuration(d.TTL) + ".\n\n" +
+				d.Link + "\n\nIf you did not expect this invitation, ignore it.",
+		}
+	case MailReset:
+		return Message{
+			To:      d.To,
+			Subject: "Reset your password",
+			Body: "Someone requested a password reset for " + d.Username + " at " + d.Origin +
+				". Choose a new password within " + formatDuration(d.TTL) + ".\n\n" +
+				d.Link + "\n\nIf this was not you, ignore this message.",
+		}
+	default:
+		return Message{
+			To:      d.To,
+			Subject: "Password changed",
+			Body: "Your password at " + d.Origin +
+				" has changed. All previous sessions have ended. If this was unexpected, contact your administrator.",
+		}
+	}
 }
 
 type job struct {
@@ -58,8 +135,11 @@ func (s *Service) worker(ctx context.Context) {
 			work, cancel := context.WithTimeout(ctx, 20*time.Second)
 			var err error
 			if j.changed {
-				err = s.send(work, Message{j.address, "Password changed",
-					"Your password at " + s.origin + " has changed. All previous sessions have ended. If this was unexpected, contact your administrator."})
+				err = s.send(work, s.formatMail(MailData{
+					Kind:   MailPasswordChanged,
+					To:     j.address,
+					Origin: s.origin,
+				}))
 			} else {
 				err = s.issueReset(work, j.address)
 			}
@@ -76,30 +156,37 @@ func (s *Service) worker(ctx context.Context) {
 // the link. Active or disabled accounts can never be invited over.
 func (s *Service) Invite(ctx context.Context, username, email, role string) error {
 	username, email = normalize(username), normalize(email)
-	if s.mailer == nil || !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
+	if s.mailer == nil || s.links == nil || !label.MatchString(username) || !validEmail(email) || s.roles[role] == nil {
 		return ErrDenied
 	}
+	uid, err := s.genID()
+	if err != nil {
+		return err
+	}
 	raw := token()
-	until := s.now().Add(7 * 24 * time.Hour).Unix()
-	// Avoid a conflict on a different username or email silently repurposing a user.
-	var id string
-	err := s.db.QueryRowContext(ctx, `INSERT INTO authkit_users
-        (id,username,email,role,link_digest,link_kind,link_until)
-        VALUES ($1,$2,$3,$4,$5,'invite',$6)
-        ON CONFLICT (email) DO UPDATE SET link_digest=excluded.link_digest,
-            link_kind='invite',link_until=excluded.link_until
-        WHERE authkit_users.username=excluded.username AND authkit_users.role=excluded.role
-            AND authkit_users.disabled=0 AND authkit_users.password_hash IS NULL
-            AND authkit_users.issuer IS NULL RETURNING id`, token(), username, email, role, digest(raw), until).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
+	expires := s.now().Add(s.inviteTTL)
+	id, err := s.links.UpsertInvite(ctx, StoredUser{
+		ID:       uid,
+		Username: username,
+		Email:    email,
+		Role:     role,
+		Revision: 1,
+	}, digest(raw), expires)
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
 		return ErrDenied
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
-	if err := s.deliverLink(ctx, raw, Message{email, "Account invitation",
-		"You have been invited to " + s.origin + " as " + username + ". Choose a password within seven days.\n\n" +
-			s.origin + "/auth/invite#" + raw + "\n\nIf you did not expect this invitation, ignore it."}); err != nil {
+	msg := s.formatMail(MailData{
+		Kind:     MailInvite,
+		To:       email,
+		Username: username,
+		Origin:   s.origin,
+		Link:     s.origin + s.basePath + "/invite#" + raw,
+		TTL:      s.inviteTTL,
+	})
+	if err := s.deliverLink(ctx, raw, msg); err != nil {
 		return err
 	}
 	s.emit(ctx, Event{Kind: EventInvited, Reason: ReasonInvite, UserID: id, Username: username, Role: role})
@@ -107,26 +194,26 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 }
 
 func (s *Service) issueReset(ctx context.Context, email string) error {
-	if !validEmail(email) {
+	if s.links == nil || !validEmail(email) {
 		return nil
 	}
 	raw := token()
-	var username string
 	now := s.now()
-	err := s.db.QueryRowContext(ctx, `UPDATE authkit_users SET link_digest=$1,
-        link_kind='reset',link_until=$2,reset_after=$3
-        WHERE email=$4 AND reset_after<=$5 AND disabled=0 AND issuer IS NULL
-        AND password_hash IS NOT NULL RETURNING username`, digest(raw), now.Add(30*time.Minute).Unix(),
-		now.Add(5*time.Minute).Unix(), email, now.Unix()).Scan(&username)
-	if errors.Is(err, sql.ErrNoRows) {
+	username, err := s.links.IssueReset(ctx, email, digest(raw), now.Add(s.resetTTL), now.Add(s.resetCooldown), now)
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
-	return s.deliverLink(ctx, raw, Message{email, "Reset your password",
-		"Someone requested a password reset for " + username + " at " + s.origin + ". Choose a new password within 30 minutes.\n\n" +
-			s.origin + "/auth/reset#" + raw + "\n\nIf this was not you, ignore this message."})
+	return s.deliverLink(ctx, raw, s.formatMail(MailData{
+		Kind:     MailReset,
+		To:       email,
+		Username: username,
+		Origin:   s.origin,
+		Link:     s.origin + s.basePath + "/reset#" + raw,
+		TTL:      s.resetTTL,
+	}))
 }
 
 func (s *Service) send(ctx context.Context, m Message) error {
@@ -141,9 +228,7 @@ func (s *Service) deliverLink(ctx context.Context, raw string, m Message) error 
 		// A timeout might happen after delivery. Only invalidate this exact link.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		_, dbErr := s.db.ExecContext(cleanup, `UPDATE authkit_users SET link_digest=NULL,
-            link_kind=NULL,link_until=NULL WHERE link_digest=$1`, digest(raw))
-		if dbErr != nil {
+		if dbErr := s.links.ClearLink(cleanup, digest(raw)); dbErr != nil {
 			return ErrUnavailable
 		}
 		return err

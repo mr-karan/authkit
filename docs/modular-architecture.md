@@ -105,11 +105,11 @@ type Session struct {
 // SessionStore persists browser sessions. Optional on account.Config when
 // Config.Store also implements SessionStore.
 type SessionStore interface {
-	Create(ctx context.Context, s Session) error
-	Get(ctx context.Context, digest string, now time.Time) (Session, error)
-	Delete(ctx context.Context, digest string) (userID string, err error)
-	DeleteByUser(ctx context.Context, userID string) error
-	Purge(ctx context.Context, now time.Time) error
+	CreateSession(ctx context.Context, s Session) error
+	GetSession(ctx context.Context, digest string, now time.Time) (Session, error)
+	DeleteSession(ctx context.Context, digest string) (userID string, err error)
+	DeleteUserSessions(ctx context.Context, userID string) error
+	PurgeSessions(ctx context.Context, now time.Time) error
 }
 ```
 

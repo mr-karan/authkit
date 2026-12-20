@@ -2,9 +2,7 @@ package account
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
-	"errors"
+	"slices"
 )
 
 // Record is the administrative view of one account. It never carries a
@@ -26,28 +24,23 @@ type Record struct {
 // List returns every account ordered by username, for administrative tools.
 // Do not expose it publicly.
 func (s *Service) List(ctx context.Context) ([]Record, error) {
-	rows, err := s.read.QueryContext(ctx, `SELECT id,username,COALESCE(email,''),role,disabled,
-        COALESCE(issuer,''),COALESCE(subject,''),oidc_groups,
-        issuer IS NULL AND password_hash IS NULL FROM authkit_users ORDER BY username`)
+	users, err := s.store.List(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	defer rows.Close()
-	var list []Record
-	for rows.Next() {
-		var r Record
-		var groups sql.NullString
-		if rows.Scan(&r.ID, &r.Username, &r.Email, &r.Role, &r.Disabled, &r.Issuer, &r.Subject,
-			&groups, &r.Pending) != nil {
-			return nil, ErrUnavailable
+	list := make([]Record, len(users))
+	for i, u := range users {
+		list[i] = Record{
+			ID:       u.ID,
+			Username: u.Username,
+			Role:     u.Role,
+			Email:    u.Email,
+			Issuer:   u.Issuer,
+			Subject:  u.Subject,
+			Groups:   slices.Clone(u.Groups),
+			Disabled: u.Disabled,
+			Pending:  u.Issuer == "" && u.PasswordHash == "",
 		}
-		if groups.Valid && json.Unmarshal([]byte(groups.String), &r.Groups) != nil {
-			return nil, ErrUnavailable
-		}
-		list = append(list, r)
-	}
-	if rows.Err() != nil {
-		return nil, ErrUnavailable
 	}
 	return list, nil
 }
@@ -56,21 +49,12 @@ func (s *Service) List(ctx context.Context) ([]Record, error) {
 // Records in the application that hold the ID keep a dangling reference.
 // Prefer Disable to keep the username reserved.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	if err := s.sessions.DeleteUserSessions(ctx, id); err != nil {
+		return ErrUnavailable
+	}
+	username, err := s.store.Delete(ctx, id)
 	if err != nil {
-		return ErrUnavailable
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM authkit_sessions WHERE user_id=$1", id); err != nil {
-		return ErrUnavailable
-	}
-	var username string
-	err = tx.QueryRowContext(ctx, "DELETE FROM authkit_users WHERE id=$1 RETURNING username", id).Scan(&username)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrDenied
-	}
-	if err != nil || tx.Commit() != nil {
-		return ErrUnavailable
+		return mapStoreError(err)
 	}
 	s.emit(ctx, Event{Kind: EventDeleted, UserID: id, Username: username})
 	return nil

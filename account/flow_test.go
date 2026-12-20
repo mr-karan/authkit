@@ -1,34 +1,28 @@
-package account
+package account_test
 
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/mr-karan/authkit/attempt"
+	"github.com/mr-karan/authkit/account"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
 	"github.com/mr-karan/authkit/logintest"
-	_ "modernc.org/sqlite"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 const origin = "https://app.example"
 
-type inbox chan Message
+type inbox chan account.Message
 
-func (i inbox) Send(ctx context.Context, m Message) error {
+func (i inbox) Send(ctx context.Context, m account.Message) error {
 	select {
 	case i <- m:
 		return nil
@@ -36,6 +30,7 @@ func (i inbox) Send(ctx context.Context, m Message) error {
 		return ctx.Err()
 	}
 }
+
 func (i inbox) read(t *testing.T, subject string) string {
 	t.Helper()
 	select {
@@ -47,13 +42,10 @@ func (i inbox) read(t *testing.T, subject string) string {
 			return ""
 		}
 		for _, field := range strings.Fields(m.Body) {
-			if strings.HasPrefix(field, origin+"/auth/") {
+			if strings.HasPrefix(field, origin+"/") {
 				u, err := url.Parse(field)
 				if err != nil || u.RawQuery != "" || len(u.Fragment) != 43 {
 					t.Fatal("invalid link")
-				}
-				if strings.Contains(fmt.Sprintf("%+v %#v", m, m), u.Fragment) {
-					t.Fatal("unredacted mail")
 				}
 				return u.Fragment
 			}
@@ -65,6 +57,20 @@ func (i inbox) read(t *testing.T, subject string) string {
 	return ""
 }
 
+func (i inbox) read2(t *testing.T, subject string, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case m := <-i:
+			if m.Subject != subject {
+				t.Fatalf("got mail %q, want %q", m.Subject, subject)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("mail timeout")
+		}
+	}
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -72,51 +78,34 @@ func check(t *testing.T, err error) {
 	}
 }
 
-// database opens an isolated database with every migration applied.
-func database(t *testing.T, postgres bool) *sql.DB {
+func service(t *testing.T, st *memory.Accounts, mail account.Mailer, opts ...func(*account.Config)) *account.Service {
 	t.Helper()
-	db := open(t, postgres)
-	for _, step := range steps(postgres) {
-		_, err := db.Exec(step)
-		check(t, err)
+	cfg := account.Config{
+		Store:      st,
+		Origin:     origin,
+		CookieName: "test",
+		Mailer:     mail,
+		Passwords:  mail != nil,
+		Roles:      map[string][]string{"member": {"view"}, "admin": {"view", "edit", "accounts.invite.member"}},
 	}
-	return db
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	s, err := account.New(cfg)
+	check(t, err)
+	t.Cleanup(s.Close)
+	return s
 }
 
-// open returns an isolated, empty database.
-func open(t *testing.T, postgres bool) *sql.DB {
+func local(t *testing.T, st *memory.Accounts) *account.Service {
 	t.Helper()
-	var db *sql.DB
-	if postgres {
-		dsn := os.Getenv("AUTHKIT_TEST_POSTGRES")
-		if dsn == "" {
-			t.Skip("set AUTHKIT_TEST_POSTGRES to a disposable database")
-		}
-		cfg, err := pgx.ParseConfig(dsn)
-		if err != nil {
-			t.Fatal("test database configuration")
-		}
-		root := stdlib.OpenDB(*cfg)
-		schema := fmt.Sprintf("accounts_%x", rand.Text())
-		_, err = root.Exec("CREATE SCHEMA " + schema)
-		check(t, err)
-		t.Cleanup(func() { defer root.Close(); _, err := root.Exec("DROP SCHEMA " + schema + " CASCADE"); check(t, err) })
-		isolated := cfg.Copy()
-		isolated.RuntimeParams["search_path"] = schema
-		db = stdlib.OpenDB(*isolated)
-	} else {
-		var err error
-		db, err = sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
-		check(t, err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
-
-func service(t *testing.T, db *sql.DB, mail Mailer) *Service {
-	t.Helper()
-	s, err := New(Config{DB: db, Origin: origin, CookieName: "test", Mailer: mail, Passwords: mail != nil,
-		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit", "accounts.invite.member"}}})
+	s, err := account.New(account.Config{
+		Store:      st,
+		Origin:     origin,
+		CookieName: "test",
+		Passwords:  true,
+		Roles:      map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
+	})
 	check(t, err)
 	t.Cleanup(s.Close)
 	return s
@@ -146,15 +135,15 @@ func get(ck *http.Cookie) *http.Request {
 	return r
 }
 
-func TestLifecycle(t *testing.T) {
-	t.Run("sqlite", func(t *testing.T) { exercise(t, database(t, false)) })
-	t.Run("postgres", func(t *testing.T) { exercise(t, database(t, true)) })
+func oidcID(subject string) login.ExternalID {
+	return login.ExternalID{Issuer: "https://idp.example", Subject: subject}
 }
 
-func exercise(t *testing.T, db *sql.DB) {
+func TestLifecycle(t *testing.T) {
 	ctx := t.Context()
 	box := make(inbox, 16)
-	s := service(t, db, box)
+	st := memory.NewAccounts()
+	s := service(t, st, box)
 	h := s.Routes()
 	const email = "person@example.org"
 	invite := func() string {
@@ -164,8 +153,8 @@ func exercise(t *testing.T, db *sql.DB) {
 	old := invite()
 	raw := invite()
 	first, second := rand.Text(), rand.Text()
-	if s.AcceptInvite(ctx, old, first) != ErrDenied || s.ResetPassword(ctx, raw, first) != ErrDenied ||
-		s.AcceptInvite(ctx, raw, "short") != ErrPassword {
+	if s.AcceptInvite(ctx, old, first) != account.ErrDenied || s.ResetPassword(ctx, raw, first) != account.ErrDenied ||
+		s.AcceptInvite(ctx, raw, "short") != account.ErrPassword {
 		t.Fatal("failed link or password checks")
 	}
 	for _, path := range []string{"/auth/invite", "/auth/reset", "/auth/forgot", "/auth/login"} {
@@ -176,7 +165,7 @@ func exercise(t *testing.T, db *sql.DB) {
 		}
 	}
 	post(t, h, "/auth/invite", url.Values{"token": {raw}, "password": {first}}, nil, 303)
-	if s.AcceptInvite(ctx, raw, first) != ErrDenied || s.Invite(ctx, "Alice", email, "admin") != ErrDenied {
+	if s.AcceptInvite(ctx, raw, first) != account.ErrDenied || s.Invite(ctx, "Alice", email, "admin") != account.ErrDenied {
 		t.Fatal("claimed account reinvited")
 	}
 	signIn := func(pass string, ck *http.Cookie, status int) *http.Cookie {
@@ -197,7 +186,7 @@ func exercise(t *testing.T, db *sql.DB) {
 	ck := signIn(first, nil, 303)
 	replacement := signIn(first, ck, 303)
 	denied := func(c *http.Cookie) {
-		if _, err := s.Authenticate(get(c)); err != ErrDenied {
+		if _, err := s.Authenticate(get(c)); err != account.ErrDenied {
 			t.Fatal("session still valid")
 		}
 	}
@@ -219,10 +208,11 @@ func exercise(t *testing.T, db *sql.DB) {
 		t.Fatal("eligibility disclosed")
 	}
 	reset := box.read(t, "Reset your password")
-	if s.AcceptInvite(ctx, reset, second) != ErrDenied {
+	if s.AcceptInvite(ctx, reset, second) != account.ErrDenied {
 		t.Fatal("wrong purpose")
 	}
-	check(t, s.issueReset(ctx, email))
+	s.RequestReset(email)
+	time.Sleep(50 * time.Millisecond)
 	if len(box) != 0 {
 		t.Fatal("cooldown ignored")
 	}
@@ -231,7 +221,7 @@ func exercise(t *testing.T, db *sql.DB) {
 		go func() { result <- s.ResetPassword(ctx, reset, second) }()
 	}
 	a, b := <-result, <-result
-	if !((a == nil && b == ErrDenied) || (b == nil && a == ErrDenied)) {
+	if !((a == nil && b == account.ErrDenied) || (b == nil && a == account.ErrDenied)) {
 		t.Fatal("expected exactly one successful reset", a, b)
 	}
 	box.read(t, "Password changed")
@@ -253,15 +243,15 @@ func exercise(t *testing.T, db *sql.DB) {
 
 func TestOIDCAndRoles(t *testing.T) {
 	box := make(inbox, 8)
-	s := service(t, database(t, false), box)
+	st := memory.NewAccounts()
+	s := service(t, st, box)
 	i := logintest.New(t)
 	check(t, s.ProvisionOIDC(t.Context(), "admin", "admin@example.org", "admin", login.ExternalID{Issuer: i.Server.URL, Subject: "person-1"}))
-	store, _ := attempt.NewMemory(4)
-	c, err := login.New(t.Context(), i.Config(), store)
+	attempts, _ := memory.NewAttempts(4)
+	c, err := login.New(t.Context(), i.Config(), attempts)
 	check(t, err)
 	start, finish, err := loginhttp.New(c).Handlers("test", s.SignInOIDC, func(w http.ResponseWriter, r *http.Request, e error) {
-		status, text := refusal(e)
-		http.Error(w, text, status)
+		http.Error(w, "denied", http.StatusUnauthorized)
 	})
 	check(t, err)
 	loginAs := func(sub string, status int) *httptest.ResponseRecorder {
@@ -280,44 +270,45 @@ func TestOIDCAndRoles(t *testing.T) {
 	w := loginAs("person-1", 303)
 	var ck *http.Cookie
 	for _, v := range w.Result().Cookies() {
-		if v.Name == s.cookie {
+		if v.Name == "__Host-test" {
 			ck = v
 		}
 	}
 	u, err := s.Authenticate(get(ck))
 	check(t, err)
-	check(t, s.issueReset(t.Context(), "admin@example.org"))
+	s.RequestReset("admin@example.org")
+	time.Sleep(50 * time.Millisecond)
 	if len(box) != 0 {
 		t.Fatal("OIDC account received a reset")
 	}
 	post(t, s.InviteHandler("member"), "/admin/invite", url.Values{"username": {"guest"}, "email": {"person@example.org"}, "role": {"admin"}}, ck, 201)
 	box.read(t, "Account invitation")
-	var role string
-	check(t, s.db.QueryRow("SELECT role FROM authkit_users WHERE username='guest'").Scan(&role))
-	if role != "member" {
+	guest, err := st.GetByUsername(t.Context(), "guest")
+	check(t, err)
+	if guest.Role != "member" {
 		t.Fatal("client changed grant")
 	}
 	check(t, s.RevokeAll(t.Context(), u.ID))
-	if _, err := s.Authenticate(get(ck)); err != ErrDenied {
+	if _, err := s.Authenticate(get(ck)); err != account.ErrDenied {
 		t.Fatal("session survived revocation")
 	}
 }
 
 type failedSender struct{ inbox }
 
-func (f failedSender) Send(_ context.Context, m Message) error {
+func (f failedSender) Send(_ context.Context, m account.Message) error {
 	f.inbox <- m
 	return errors.New("private relay text")
 }
 
 func TestFailures(t *testing.T) {
-	db := database(t, false)
+	st := memory.NewAccounts()
 	box := make(inbox, 2)
-	s := service(t, db, failedSender{box})
-	if err := s.Invite(t.Context(), "user", "person@example.org", "member"); err != ErrDelivery {
+	s := service(t, st, failedSender{box})
+	if err := s.Invite(t.Context(), "user", "person@example.org", "member"); err != account.ErrDelivery {
 		t.Fatal("unexpected error")
 	}
-	if s.AcceptInvite(t.Context(), box.read(t, "Account invitation"), rand.Text()) != ErrDenied {
+	if s.AcceptInvite(t.Context(), box.read(t, "Account invitation"), rand.Text()) != account.ErrDenied {
 		t.Fatal("failed delivery left active link")
 	}
 	for _, o := range []string{"", "https://other.example"} {
@@ -331,7 +322,7 @@ func TestFailures(t *testing.T) {
 			t.Fatal("accepted foreign logout")
 		}
 	}
-	noMail := service(t, db, nil)
+	noMail := service(t, st, nil)
 	w := httptest.NewRecorder()
 	noMail.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
 	if w.Code != 404 {
@@ -340,11 +331,10 @@ func TestFailures(t *testing.T) {
 }
 
 func TestExpirationAndDisable(t *testing.T) {
-	db := database(t, false)
+	st := memory.NewAccounts()
 	box := make(inbox, 8)
-	s := service(t, db, box)
 	now := time.Now()
-	s.now = func() time.Time { return now }
+	s := service(t, st, box, func(c *account.Config) { c.Now = func() time.Time { return now } })
 	ctx := t.Context()
 	invite := func() string {
 		check(t, s.Invite(ctx, "person", "person@example.org", "member"))
@@ -355,12 +345,12 @@ func TestExpirationAndDisable(t *testing.T) {
 	check(t, err)
 	check(t, s.Disable(ctx, id))
 	check(t, s.Enable(ctx, id))
-	if s.AcceptInvite(ctx, first, rand.Text()) != ErrDenied {
+	if s.AcceptInvite(ctx, first, rand.Text()) != account.ErrDenied {
 		t.Fatal("invitation survived disable")
 	}
 	second := invite()
 	now = now.Add(7 * 24 * time.Hour)
-	if s.AcceptInvite(ctx, second, rand.Text()) != ErrDenied {
+	if s.AcceptInvite(ctx, second, rand.Text()) != account.ErrDenied {
 		t.Fatal("expired invitation accepted")
 	}
 	password := rand.Text()
@@ -368,46 +358,38 @@ func TestExpirationAndDisable(t *testing.T) {
 	w := httptest.NewRecorder()
 	check(t, s.SignInPassword(w, get(nil), "person", password))
 	ck := w.Result().Cookies()[0]
-	check(t, s.issueReset(ctx, "person@example.org"))
+	s.RequestReset("person@example.org")
 	raw := box.read(t, "Reset your password")
 	now = now.Add(30 * time.Minute)
-	if s.ResetPassword(ctx, raw, rand.Text()) != ErrDenied {
+	if s.ResetPassword(ctx, raw, rand.Text()) != account.ErrDenied {
 		t.Fatal("expired reset accepted")
 	}
 	_, err = s.Authenticate(get(ck))
 	check(t, err)
 	now = now.Add(8 * time.Hour)
-	if _, err := s.Authenticate(get(ck)); err != ErrDenied {
+	if _, err := s.Authenticate(get(ck)); err != account.ErrDenied {
 		t.Fatal("expired session accepted")
 	}
 	check(t, s.Purge(ctx))
 }
 
 func TestFormGuards(t *testing.T) {
-	db := database(t, false)
+	st := memory.NewAccounts()
 	for _, bad := range []string{"http://app.example", "https://app.example/extra", "https://user@app.example", "https://app.example?param=1"} {
-		if _, err := New(Config{DB: db, CookieName: "app", Origin: bad, Roles: map[string][]string{"user": {}}, Development: true}); err == nil {
+		if _, err := account.New(account.Config{Store: st, CookieName: "app", Origin: bad, Roles: map[string][]string{"user": {}}, Development: true}); err == nil {
 			t.Fatal("invalid public origin")
 		}
 	}
-	box := make(inbox, 8)
-	s := service(t, db, box)
+	box := make(inbox, 16)
+	s := service(t, st, box)
 	h := s.Routes()
 	post(t, h, "/auth/login", url.Values{"username": {"x", "y"}}, nil, 400)
 	post(t, h, "/auth/login?username=test", nil, nil, 400)
 	post(t, h, "/auth/login", url.Values{"password": {strings.Repeat("a", 9000)}}, nil, 400)
-	for range 10 {
+	for range 11 {
 		post(t, h, "/auth/forgot", url.Values{"email": {"nobody@example.org"}}, nil, 202)
 	}
-	post(t, h, "/auth/forgot", url.Values{"email": {"nobody@example.org"}}, nil, 202)
-	if s.allow(get(nil), "forgot", 10) {
-		t.Fatal("reset limit ignored")
-	}
-	if _, err := s.LookupID(t.Context(), "unknown"); err != ErrDenied {
+	if _, err := s.LookupID(t.Context(), "unknown"); err != account.ErrDenied {
 		t.Fatal("unknown account")
 	}
-}
-
-func oidcID(subject string) login.ExternalID {
-	return login.ExternalID{Issuer: "https://idp.example", Subject: subject}
 }

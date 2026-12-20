@@ -1,11 +1,16 @@
 package account
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"html/template"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/mr-karan/authkit/login"
 )
@@ -31,9 +36,13 @@ type Page struct {
 	// Nonce is fresh for each page, for a Content-Security-Policy
 	// script-src 'nonce-...' source. Render sets its own headers.
 	Nonce string
+	// BasePath is the configured route prefix, defaulting to "/auth".
+	BasePath string
+	// MinPasswordLength is the configured minimum rune length for new passwords.
+	MinPasswordLength int
 	// Link reports that the form needs the one-time token from the URL
 	// fragment in a field named token. Move it with a nonce script and
-	// remove the fragment from history, as the built-in page does.
+	// remove the fragment from history, as DefaultRender does.
 	Link bool
 	// Passwords reports that password sign-in is enabled. Recovery reports
 	// that a Mailer is configured for invitations and resets.
@@ -41,20 +50,26 @@ type Page struct {
 }
 
 // refusal maps an error from an account method to a status and a generic text.
-func refusal(err error) (int, string) {
+func (s *Service) refusal(err error) (int, string) {
 	switch {
 	case errors.Is(err, ErrDenied):
 		return http.StatusUnauthorized, "Credentials or link not accepted"
 	case errors.Is(err, ErrPassword):
-		return http.StatusBadRequest, "Choose a different password with at least 15 characters"
+		return http.StatusBadRequest, fmt.Sprintf("Choose a different password with at least %d characters", s.minPasswordLength)
 	default:
 		return http.StatusServiceUnavailable, "Account service unavailable"
 	}
 }
 
+func retryHeader(d time.Duration) string {
+	secs := int(math.Ceil(d.Seconds()))
+	return strconv.Itoa(max(1, secs))
+}
+
 // page fills the fields every page shares and hands it to the renderer.
 func (s *Service) page(w http.ResponseWriter, r *http.Request, p Page) {
 	p.Nonce, p.Passwords, p.Recovery = token(), s.passwords, s.mailer != nil
+	p.BasePath, p.MinPasswordLength = s.basePath, s.minPasswordLength
 	p.Link = p.Status == http.StatusOK && (p.Kind == PageInvite || p.Kind == PageReset)
 	if p.Next == "" {
 		p.Next = s.fallback
@@ -63,7 +78,7 @@ func (s *Service) page(w http.ResponseWriter, r *http.Request, p Page) {
 }
 
 func (s *Service) refuse(w http.ResponseWriter, r *http.Request, p Page, err error) {
-	p.Status, p.Message = refusal(err)
+	p.Status, p.Message = s.refusal(err)
 	s.page(w, r, p)
 }
 
@@ -91,13 +106,7 @@ func (s *Service) Protect(next http.Handler) http.Handler {
 	}))
 }
 
-// Routes serves the account pages and actions under /auth/. Mount it at
-// /auth/ without stripping the prefix. GET and POST /auth/logout always work.
-// Passwords adds /auth/login and /auth/change. A Mailer adds /auth/forgot,
-// /auth/invite and /auth/reset. With a custom Render, GET /auth/login is
-// served even without Passwords, so one page can offer every sign-in method.
-func (s *Service) Routes() http.Handler {
-	mux := http.NewServeMux()
+func (s *Service) enabledForms() map[PageKind]string {
 	forms := map[PageKind]string{PageLogout: "Sign out"}
 	if s.passwords || s.custom {
 		forms[PageLogin] = "Sign in"
@@ -108,34 +117,59 @@ func (s *Service) Routes() http.Handler {
 	if s.mailer != nil {
 		forms[PageForgot], forms[PageInvite], forms[PageReset] = "Forgot password", "Accept invitation", "Reset password"
 	}
-	for kind, title := range forms {
-		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == "GET" || r.Method == "HEAD":
-				next := ""
-				if q, err := url.ParseQuery(r.URL.RawQuery); err == nil && len(q["next"]) == 1 {
-					next = login.ReturnPath(s.prefix, s.fallback, q.Get("next"))
-				}
-				s.page(w, r, Page{Kind: kind, Title: title, Status: http.StatusOK, Next: next})
-			case r.Method == "POST" && kind == PageLogout:
-				if err := s.Logout(w, r); err != nil {
-					s.refuse(w, r, Page{Kind: kind, Title: title}, err)
-					return
-				}
-				http.Redirect(w, r, s.afterLogout, http.StatusSeeOther)
-			case r.Method == "POST" && (kind != PageLogin || s.passwords):
-				s.post(w, r, kind, title, "")
-			case r.Method == "POST":
-				http.NotFound(w, r)
-			default:
-				w.Header().Set("Allow", "GET, HEAD, POST")
-				http.Error(w, "Method not allowed", 405)
+	return forms
+}
+
+func (s *Service) formHandler(kind PageKind, title string) http.Handler {
+	h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" || r.Method == "HEAD":
+			next := ""
+			if q, err := url.ParseQuery(r.URL.RawQuery); err == nil && len(q["next"]) == 1 {
+				next = login.ReturnPath(s.prefix, s.fallback, q.Get("next"))
 			}
-		}))
-		if kind == PageChange {
-			h = s.RequireLogin(h)
+			s.page(w, r, Page{Kind: kind, Title: title, Status: http.StatusOK, Next: next})
+		case r.Method == "POST" && kind == PageLogout:
+			if err := s.Logout(w, r); err != nil {
+				s.refuse(w, r, Page{Kind: kind, Title: title}, err)
+				return
+			}
+			http.Redirect(w, r, s.afterLogout, http.StatusSeeOther)
+		case r.Method == "POST" && (kind != PageLogin || s.passwords):
+			s.post(w, r, kind, title, "")
+		case r.Method == "POST":
+			http.NotFound(w, r)
+		default:
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			http.Error(w, "Method not allowed", 405)
 		}
-		mux.Handle("/auth/"+string(kind), h)
+	}))
+	if kind == PageChange {
+		h = s.RequireLogin(h)
+	}
+	return h
+}
+
+// Handler returns a Protect-wrapped http.Handler for one enabled account page
+// kind, allowing applications to mount individual routes on any router.
+// It panics if kind is unsupported or disabled by configuration.
+func (s *Service) Handler(kind PageKind) http.Handler {
+	title, ok := s.enabledForms()[kind]
+	if !ok {
+		panic("account: page kind not enabled")
+	}
+	return s.Protect(s.formHandler(kind, title))
+}
+
+// Routes serves the account pages and actions under Config.BasePath
+// (default /auth/). Mount it at BasePath+"/" without stripping the prefix.
+// GET and POST logout always work. Passwords adds login and change. A Mailer
+// adds forgot, invite, and reset. With a custom Render, GET login is served
+// even without Passwords, so one page can offer every sign-in method.
+func (s *Service) Routes() http.Handler {
+	mux := http.NewServeMux()
+	for kind, title := range s.enabledForms() {
+		mux.Handle(s.basePath+"/"+string(kind), s.formHandler(kind, title))
 	}
 	return s.Protect(mux)
 }
@@ -187,7 +221,10 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind PageKind, ti
 		return
 	}
 	if kind == PageForgot {
-		if s.allow(r, string(kind), 10) {
+		allowed, _, err := s.allow(r, string(kind), s.limits.ForgotPerClient)
+		if err != nil && s.report != nil {
+			s.report(ErrUnavailable)
+		} else if err == nil && allowed {
 			s.RequestReset(f.Get("email"))
 		}
 		p.Status, p.Message = http.StatusAccepted, "If an account is eligible, a reset link will be sent."
@@ -198,16 +235,27 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind PageKind, ti
 	if kind == PageLogin {
 		p.Next = login.ReturnPath(s.prefix, s.fallback, f.Get("next"))
 	}
-	if !s.allow(r, string(kind), 20) || (kind == PageLogin && !s.charge("name:"+digest(normalize(username)), 10)) {
+	allowed, retry, err := s.allow(r, string(kind), s.limits.FormPerClient)
+	if err == nil && allowed && kind == PageLogin {
+		allowed, retry, err = s.charge(r.Context(), "name:"+digest(normalize(username)), s.limits.LoginPerUsername)
+	}
+	if err != nil {
+		if kind == PageLogin {
+			s.failed(r.Context(), Event{Method: "password", Reason: ReasonUnavailable}, ErrUnavailable)
+		}
+		s.refuse(w, r, p, ErrUnavailable)
+		return
+	}
+	if !allowed {
 		if kind == PageLogin {
 			s.failed(r.Context(), Event{Method: "password", Reason: ReasonLimited}, ErrDenied)
 		}
+		w.Header().Set("Retry-After", retryHeader(retry))
 		p.Status, p.Message = http.StatusTooManyRequests, "Try again later"
 		s.page(w, r, p)
 		return
 	}
-	var err error
-	destination := "/auth/login"
+	destination := s.basePath + "/login"
 	switch kind {
 	case PageLogin:
 		err = s.SignInPassword(w, r, username, f.Get("password"))
@@ -246,7 +294,7 @@ var page = template.Must(template.New("account").Parse(`<!doctype html>
 <main>
 <h1>{{.Title}}</h1>
 {{if eq .Kind "logout"}}
-<form method="post" action="/auth/logout"><button>{{.Title}}</button></form>
+<form method="post" action="{{.BasePath}}/logout"><button>{{.Title}}</button></form>
 {{else if and (eq .Kind "login") (not .Passwords)}}
 <p>Password sign-in is not enabled.</p>
 {{else}}
@@ -262,7 +310,7 @@ var page = template.Must(template.New("account").Parse(`<!doctype html>
 {{if eq .Kind "login"}}
 <p><label>Password <input required name="password" type="password" autocomplete="current-password"></label></p>
 {{else}}
-<p><label>New password (at least 15 characters) <input required name="password" type="password" autocomplete="new-password" minlength="15"></label></p>
+<p><label>New password (at least {{.MinPasswordLength}} characters) <input required name="password" type="password" autocomplete="new-password" minlength="{{.MinPasswordLength}}"></label></p>
 {{end}}
 {{end}}
 {{if .Link}}
@@ -275,17 +323,20 @@ history.replaceState(null, "", location.pathname);
 {{end}}
 <button>{{.Title}}</button>
 </form>
-{{if and (eq .Kind "login") .Recovery}}<p><a href="/auth/forgot">Forgot password?</a></p>{{end}}
+{{if and (eq .Kind "login") .Recovery}}<p><a href="{{.BasePath}}/forgot">Forgot password?</a></p>{{end}}
 {{end}}
 </main></html>`))
 
-// builtin is the default Render. It shows minimal forms and answers every
-// other status with plain text.
-func builtin(w http.ResponseWriter, _ *http.Request, p Page) {
+// DefaultRender writes minimal CSP-protected HTML forms and plain-text error
+// responses. Custom Config.Render functions may delegate unchanged page kinds
+// to DefaultRender.
+func DefaultRender(w http.ResponseWriter, _ *http.Request, p Page) {
 	if p.Status != http.StatusOK {
 		http.Error(w, p.Message, p.Status)
 		return
 	}
+	p.BasePath = cmp.Or(p.BasePath, "/auth")
+	p.MinPasswordLength = cmp.Or(p.MinPasswordLength, 15)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-"+p.Nonce+"'")
 	_ = page.Execute(w, p)

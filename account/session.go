@@ -2,10 +2,9 @@ package account
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/mr-karan/authkit/login"
@@ -58,29 +57,35 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 // must have been provisioned for this exact issuer and subject. It stores no
 // groups and clears any snapshot an earlier AdmitOIDC sign-in stored.
 func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
+	ctx := r.Context()
 	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
 	if id.Issuer == "" || id.Subject == "" {
 		e.Reason = ReasonNotProvisioned
-		s.failed(r.Context(), e, ErrDenied)
+		s.failed(ctx, e, ErrDenied)
 		return ErrDenied
 	}
-	var c credential
-	var disabled bool
-	err := s.db.QueryRowContext(r.Context(), `UPDATE authkit_users SET oidc_groups=NULL
-        WHERE issuer=$1 AND subject=$2 RETURNING id,revision,username,disabled`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &disabled)
+	u, err := s.store.GetByOIDC(ctx, id.Issuer, id.Subject)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	case errors.Is(err, ErrNotFound):
 		e.Reason, err = ReasonNotProvisioned, ErrDenied
 	case err != nil:
 		err = ErrUnavailable
-	case disabled:
-		e.UserID, e.Reason, err = c.id, ReasonDisabled, ErrDenied
+	case u.Disabled:
+		e.UserID, e.Username, e.Reason, err = u.ID, u.Username, ReasonDisabled, ErrDenied
 	default:
-		e.UserID = c.id
-		err = s.start(w, r, c, &e)
+		e.UserID, e.Username = u.ID, u.Username
+		rev, uerr := s.store.UpdateOIDC(ctx, u.ID, u.Email, u.Role, nil)
+		switch {
+		case errors.Is(uerr, ErrNotFound):
+			e.Reason, err = ReasonChanged, ErrDenied
+		case uerr != nil:
+			err = ErrUnavailable
+		default:
+			err = s.start(w, r, credential{id: u.ID, revision: rev}, &e)
+		}
 	}
 	if err != nil {
-		s.failed(r.Context(), e, err)
+		s.failed(ctx, e, err)
 	}
 	return err
 }
@@ -107,85 +112,140 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 // login_failed event.
 func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e *Event) error {
 	ctx := r.Context()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ErrUnavailable
-	}
-	defer tx.Rollback()
 	raw := token()
-	err = tx.QueryRowContext(ctx, `INSERT INTO authkit_sessions (digest,expires,user_id,revision)
-        SELECT $1,$2,id,revision FROM authkit_users WHERE id=$3 AND revision=$4 AND disabled=0
-        RETURNING (SELECT role FROM authkit_users WHERE id=user_id),
-            (SELECT username FROM authkit_users WHERE id=user_id)`,
-		digest(raw), s.now().Add(s.lifetime).Unix(), c.id, c.revision).Scan(&e.Role, &e.Username)
-	if errors.Is(err, sql.ErrNoRows) {
-		e.Reason = ReasonChanged
-		return ErrDenied
+	sess := Session{
+		Digest:   digest(raw),
+		UserID:   c.id,
+		Revision: c.revision,
+		Expires:  s.now().Add(s.lifetime),
 	}
-	if err != nil {
-		return ErrUnavailable
-	}
-	if s.roles[e.Role] == nil {
-		e.Reason = ReasonUnknownRole
-		return ErrDenied
-	}
+	var replaceDigest string
 	if old := s.cookieValue(r); old != "" {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM authkit_sessions WHERE digest=$1", digest(old)); err != nil {
+		replaceDigest = digest(old)
+	}
+
+	var u StoredUser
+	var err error
+	if s.startFast != nil {
+		u, err = s.startFast.StartSession(ctx, sess, replaceDigest)
+		if errors.Is(err, ErrNotFound) {
+			e.Reason = ReasonChanged
+			return ErrDenied
+		}
+		if err != nil {
 			return ErrUnavailable
 		}
+		if s.roles[u.Role] == nil {
+			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+			e.Reason = ReasonUnknownRole
+			return ErrDenied
+		}
+	} else {
+		u, err = s.store.GetByID(ctx, c.id)
+		if errors.Is(err, ErrNotFound) || (err == nil && (u.Disabled || u.Revision != c.revision)) {
+			e.Reason = ReasonChanged
+			return ErrDenied
+		}
+		if err != nil {
+			return ErrUnavailable
+		}
+		if s.roles[u.Role] == nil {
+			e.Reason = ReasonUnknownRole
+			return ErrDenied
+		}
+		if err := s.sessions.CreateSession(ctx, sess); err != nil {
+			return ErrUnavailable
+		}
+		// Recheck after writing to the session store so a concurrent disable,
+		// revocation, or role removal cannot leave a live cookie behind.
+		u2, err := s.store.GetByID(ctx, c.id)
+		if err != nil || u2.Disabled || u2.Revision != c.revision || s.roles[u2.Role] == nil {
+			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return ErrUnavailable
+			}
+			if err == nil && !u2.Disabled && u2.Revision == c.revision && s.roles[u2.Role] == nil {
+				e.Reason = ReasonUnknownRole
+			} else {
+				e.Reason = ReasonChanged
+			}
+			return ErrDenied
+		}
+		u = u2
+		if replaceDigest != "" {
+			if _, err := s.sessions.DeleteSession(ctx, replaceDigest); err != nil && !errors.Is(err, ErrNotFound) {
+				_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+				return ErrUnavailable
+			}
+		}
 	}
-	if tx.Commit() != nil {
-		return ErrUnavailable
-	}
+
+	e.Role, e.Username = u.Role, u.Username
 	s.setCookie(w, raw)
-	login := *e
-	login.Kind, login.Reason, login.UserID = EventLogin, "", c.id
-	s.emit(ctx, login)
+	ev := *e
+	ev.Kind, ev.Reason, ev.UserID = EventLogin, "", c.id
+	s.emit(ctx, ev)
 	return nil
 }
 
 // Logout invalidates the presented session. Call only after CSRF checks.
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	if raw := s.cookieValue(r); raw != "" {
-		e := Event{Kind: EventLogout}
-		err := s.db.QueryRowContext(r.Context(), `DELETE FROM authkit_sessions WHERE digest=$1
-            RETURNING user_id,(SELECT username FROM authkit_users WHERE id=user_id)`, digest(raw)).Scan(&e.UserID, &e.Username)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		uid, err := s.sessions.DeleteSession(r.Context(), digest(raw))
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return ErrUnavailable
 		}
 		if err == nil {
-			defer s.emit(r.Context(), e)
+			var username string
+			if u, uerr := s.store.GetByID(r.Context(), uid); uerr == nil {
+				username = u.Username
+			}
+			defer s.emit(r.Context(), Event{Kind: EventLogout, UserID: uid, Username: username})
 		}
 	}
 	s.setCookie(w, "")
 	return nil
 }
 
-// Authenticate loads the session and current role from ReadDB, or DB when
-// ReadDB is nil.
+// Authenticate loads the session and current role.
 func (s *Service) Authenticate(r *http.Request) (User, error) {
 	raw := s.cookieValue(r)
 	if raw == "" {
 		return User{}, ErrDenied
 	}
-	var u User
-	var groups sql.NullString
-	err := s.read.QueryRowContext(r.Context(), `SELECT u.id,u.username,COALESCE(u.email,''),u.role,
-        COALESCE(u.issuer,''),COALESCE(u.subject,''),u.oidc_groups
-        FROM authkit_sessions s JOIN authkit_users u ON u.id=s.user_id
-        WHERE s.digest=$1 AND s.expires>$2 AND s.revision=u.revision AND u.disabled=0`,
-		digest(raw), s.now().Unix()).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &u.Issuer, &u.Subject, &groups)
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx := r.Context()
+	now := s.now()
+	var su StoredUser
+	var err error
+	if s.authFast != nil {
+		su, err = s.authFast.AuthenticateSession(ctx, digest(raw), now)
+	} else {
+		sess, serr := s.sessions.GetSession(ctx, digest(raw), now)
+		if serr != nil {
+			return User{}, mapStoreError(serr)
+		}
+		su, err = s.store.GetByID(ctx, sess.UserID)
+		if err == nil && (su.Disabled || su.Revision != sess.Revision) {
+			return User{}, ErrDenied
+		}
+	}
+	if err != nil {
+		return User{}, mapStoreError(err)
+	}
+	grants := s.roles[su.Role]
+	if grants == nil || (su.Issuer == "" && !s.passwords) {
 		return User{}, ErrDenied
 	}
-	if err != nil || (groups.Valid && json.Unmarshal([]byte(groups.String), &u.Groups) != nil) {
-		return User{}, ErrUnavailable
-	}
-	u.grants = s.roles[u.Role]
-	if u.grants == nil || (u.Issuer == "" && !s.passwords) {
-		return User{}, ErrDenied
-	}
-	return u, nil
+	return User{
+		ID:       su.ID,
+		Username: su.Username,
+		Role:     su.Role,
+		Email:    su.Email,
+		Issuer:   su.Issuer,
+		Subject:  su.Subject,
+		Groups:   slices.Clone(su.Groups),
+		grants:   grants,
+	}, nil
 }
 
 // RequireLogin protects a browser route and makes Current available. A
@@ -207,7 +267,7 @@ func (s *Service) require(action string, next http.Handler) http.Handler {
 		u, err := s.Authenticate(r)
 		if err != nil || (action != "" && !u.Can(action)) {
 			p := Page{Kind: PageError, Title: "Sign in"}
-			switch p.Status, p.Message = refusal(err); {
+			switch p.Status, p.Message = s.refusal(err); {
 			case err == nil:
 				p.Title, p.Status, p.Message = "Forbidden", http.StatusForbidden, "Forbidden"
 			case p.Status == http.StatusUnauthorized:

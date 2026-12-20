@@ -1,13 +1,15 @@
-package account
+package account_test
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 func TestProtect(t *testing.T) {
-	s := local(t, database(t, false))
+	s := local(t, memory.NewAccounts())
 	var hits int
 	h := s.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++

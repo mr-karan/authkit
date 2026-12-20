@@ -3,9 +3,6 @@ package account
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -79,7 +76,7 @@ func (s *Service) AdmitOIDC(admit Admit) loginhttp.SignIn {
 	}
 }
 
-func groupsJSON(groups []string) (any, bool) {
+func cleanGroups(groups []string) ([]string, bool) {
 	if len(groups) == 0 {
 		return nil, true
 	}
@@ -92,17 +89,14 @@ func groupsJSON(groups []string) (any, bool) {
 			return nil, false
 		}
 	}
-	b, err := json.Marshal(groups)
-	return string(b), err == nil
+	return groups, true
 }
 
 // admit finds or creates the account for id and applies the admission.
 func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *Event) (credential, error) {
 	a.Username, a.Email = normalize(a.Username), normalize(a.Email)
-	groups, ok := groupsJSON(a.Groups)
-	var email any
+	groups, ok := cleanGroups(a.Groups)
 	if a.Email != "" {
-		email = a.Email
 		ok = ok && validEmail(a.Email)
 	}
 	if !ok || (a.Role != "" && s.roles[a.Role] == nil) {
@@ -110,12 +104,8 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 		return credential{}, ErrDenied
 	}
 	for range 2 {
-		var c credential
-		var role string
-		var disabled bool
-		err := s.db.QueryRowContext(ctx, `SELECT id,revision,username,role,disabled FROM authkit_users
-            WHERE issuer=$1 AND subject=$2`, id.Issuer, id.Subject).Scan(&c.id, &c.revision, &e.Username, &role, &disabled)
-		if errors.Is(err, sql.ErrNoRows) {
+		u, err := s.store.GetByOIDC(ctx, id.Issuer, id.Subject)
+		if errors.Is(err, ErrNotFound) {
 			if !a.Create {
 				e.Reason = ReasonNotProvisioned
 				return credential{}, ErrDenied
@@ -124,57 +114,59 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 				e.Reason = ReasonInvalidAdmission
 				return credential{}, ErrDenied
 			}
-			c.id, c.revision = rand.Text(), 1
-			res, err := s.db.ExecContext(ctx, `INSERT INTO authkit_users (id,username,email,role,issuer,subject,oidc_groups)
-                VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, c.id, a.Username, email, a.Role, id.Issuer, id.Subject, groups)
+			uid, err := s.genID()
 			if err != nil {
-				return credential{}, ErrUnavailable
+				return credential{}, err
 			}
-			if n, err := res.RowsAffected(); err != nil {
-				return credential{}, ErrUnavailable
-			} else if n == 1 {
-				s.emit(ctx, Event{Kind: EventCreated, Method: "oidc", Reason: ReasonOIDC, UserID: c.id, Username: a.Username,
+			err = s.store.Create(ctx, StoredUser{
+				ID:       uid,
+				Username: a.Username,
+				Email:    a.Email,
+				Role:     a.Role,
+				Revision: 1,
+				Issuer:   id.Issuer,
+				Subject:  id.Subject,
+				Groups:   groups,
+			})
+			if err == nil {
+				s.emit(ctx, Event{Kind: EventCreated, Method: "oidc", Reason: ReasonOIDC, UserID: uid, Username: a.Username,
 					Issuer: id.Issuer, Subject: id.Subject, Role: a.Role})
-				return c, nil
+				return credential{id: uid, revision: 1}, nil
 			}
-			// Another sign-in created this identity first, or the name or
-			// address is taken. Look again to tell them apart.
-			continue
+			if errors.Is(err, ErrConflict) {
+				// Another sign-in created this identity first, or the name or
+				// address is taken. Look again to tell them apart.
+				continue
+			}
+			return credential{}, ErrUnavailable
 		}
 		if err != nil {
 			return credential{}, ErrUnavailable
 		}
-		e.UserID = c.id
-		if disabled {
+		e.UserID = u.ID
+		e.Username = u.Username
+		if u.Disabled {
 			e.Reason = ReasonDisabled
 			return credential{}, ErrDenied
 		}
-		if email != nil {
-			var taken bool
-			if s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM authkit_users WHERE email=$1 AND id<>$2)`,
-				email, c.id).Scan(&taken) != nil {
-				return credential{}, ErrUnavailable
-			}
-			if taken {
-				e.Reason = ReasonConflict
-				return credential{}, ErrConflict
-			}
-		}
-		next := cmp.Or(a.Role, role)
-		err = s.db.QueryRowContext(ctx, `UPDATE authkit_users SET email=$1,role=$2,oidc_groups=$3
-            WHERE id=$4 AND disabled=0 RETURNING revision`, email, next, groups, c.id).Scan(&c.revision)
-		if errors.Is(err, sql.ErrNoRows) {
+		next := cmp.Or(a.Role, u.Role)
+		rev, err := s.store.UpdateOIDC(ctx, u.ID, a.Email, next, groups)
+		if errors.Is(err, ErrNotFound) {
 			e.Reason = ReasonChanged
 			return credential{}, ErrDenied
+		}
+		if errors.Is(err, ErrConflict) {
+			e.Reason = ReasonConflict
+			return credential{}, ErrConflict
 		}
 		if err != nil {
 			return credential{}, ErrUnavailable
 		}
-		if next != role {
-			s.emit(ctx, Event{Kind: EventRoleChanged, Method: "oidc", Reason: ReasonSignIn, UserID: c.id,
-				Username: e.Username, Issuer: id.Issuer, Subject: id.Subject, Role: next})
+		if next != u.Role {
+			s.emit(ctx, Event{Kind: EventRoleChanged, Method: "oidc", Reason: ReasonSignIn, UserID: u.ID,
+				Username: u.Username, Issuer: id.Issuer, Subject: id.Subject, Role: next})
 		}
-		return c, nil
+		return credential{id: u.ID, revision: rev}, nil
 	}
 	e.Reason = ReasonConflict
 	return credential{}, ErrConflict

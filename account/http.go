@@ -19,7 +19,15 @@ func failure(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Service) protect(next http.Handler) http.Handler {
+// Protect guards a browser handler against cross-site requests. GET, HEAD
+// and OPTIONS pass. Every other method needs exactly one Origin header equal
+// to Config.Origin and must pass http.CrossOriginProtection, which refuses a
+// cross-site or same-site Sec-Fetch-Site. Refused requests get 403. Protect
+// also sets Cache-Control: no-store and Referrer-Policy: same-origin. The
+// account routes, Require and RequireLogin already use it. Wrap your own
+// state-changing handlers that rely on Authenticate in it, and keep GET
+// handlers free of side effects.
+func (s *Service) Protect(next http.Handler) http.Handler {
 	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		// A no-referrer policy can send Origin: null on form POSTs.
@@ -70,7 +78,7 @@ func (s *Service) Routes() http.Handler {
 		}
 		mux.Handle("/auth/"+kind, h)
 	}
-	return s.protect(mux)
+	return s.Protect(mux)
 }
 
 // InviteHandler serves a protected invitation form at an application route.

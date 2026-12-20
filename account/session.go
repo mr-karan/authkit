@@ -195,7 +195,7 @@ func (s *Service) Require(action string, next http.Handler) http.Handler {
 }
 
 func (s *Service) require(action string, next http.Handler) http.Handler {
-	return s.protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := s.Authenticate(r)
 		if err != nil {
 			failure(w, err)

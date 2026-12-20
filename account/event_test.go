@@ -118,9 +118,7 @@ func TestEvents(t *testing.T) {
 	w := httptest.NewRecorder()
 	check(t, s.SignInOIDC(w, get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-1"}))
 	cookie(w.Result().Cookies()[0])
-	if s.SignInOIDC(httptest.NewRecorder(), get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-9"}) != account.ErrDenied {
-		t.Fatal("unknown subject admitted")
-	}
+	expectRefused(t, s.SignInOIDC(httptest.NewRecorder(), get(nil), login.Identity{Issuer: "https://idp.example", Subject: "s-9"}), account.ReasonNotProvisioned)
 	rec.expect(t, now, "created/oidc/provisioned/sam", "login/oidc//sam", "login_failed/oidc/not_provisioned/")
 	if e := all[len(all)-1]; e.Issuer != "https://idp.example" || e.Subject != "s-9" {
 		t.Fatalf("refused OIDC event %+v", e)

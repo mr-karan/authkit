@@ -54,7 +54,7 @@ func (s *Service) AdmitOIDC(admit Admit) loginhttp.SignIn {
 		if id.Issuer == "" || id.Subject == "" {
 			e.Reason = ReasonInvalidAdmission
 			s.failed(ctx, e, ErrDenied)
-			return ErrDenied
+			return refused(e.Reason)
 		}
 		a, err := admit(ctx, id)
 		if err != nil {
@@ -68,6 +68,9 @@ func (s *Service) AdmitOIDC(admit Admit) loginhttp.SignIn {
 		}
 		if err != nil {
 			s.failed(ctx, e, err)
+			if errors.Is(err, ErrDenied) {
+				return refused(e.Reason)
+			}
 		}
 		return err
 	}

@@ -62,7 +62,7 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 	if id.Issuer == "" || id.Subject == "" {
 		e.Reason = ReasonNotProvisioned
 		s.failed(ctx, e, ErrDenied)
-		return ErrDenied
+		return refused(e.Reason)
 	}
 	u, err := s.store.GetByOIDC(ctx, id.Issuer, id.Subject)
 	switch {
@@ -86,6 +86,9 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 	}
 	if err != nil {
 		s.failed(ctx, e, err)
+		if errors.Is(err, ErrDenied) {
+			return refused(e.Reason)
+		}
 	}
 	return err
 }
@@ -103,6 +106,9 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	}
 	if err != nil {
 		s.failed(r.Context(), e, err)
+		if errors.Is(err, ErrDenied) {
+			return refused(e.Reason)
+		}
 	}
 	return err
 }

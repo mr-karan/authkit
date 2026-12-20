@@ -130,9 +130,7 @@ func TestPasswordsSwitch(t *testing.T) {
 		t.Fatal("local session accepted with passwords off")
 	}
 	w := httptest.NewRecorder()
-	if err := off.SignInPassword(w, get(nil), "alice", password); err != account.ErrDenied {
-		t.Fatal("password sign-in with passwords off")
-	}
+	expectRefused(t, off.SignInPassword(w, get(nil), "alice", password), account.ReasonCredentials)
 	for _, path := range []string{"/auth/login", "/auth/change"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("POST", origin+path, strings.NewReader("username=alice"))
@@ -149,9 +147,7 @@ func TestPasswordsSwitch(t *testing.T) {
 	bobID, err := off.CreateLocal(ctx, "bob", "bob@example.org", "member", bobPW)
 	check(t, err)
 	check(t, off.SetPassword(ctx, bobID, nextPW))
-	if err := off.SignInPassword(httptest.NewRecorder(), get(nil), "bob", nextPW); err != account.ErrDenied {
-		t.Fatalf("password sign-in succeeded while Passwords=false: %v", err)
-	}
+	expectRefused(t, off.SignInPassword(httptest.NewRecorder(), get(nil), "bob", nextPW), account.ReasonCredentials)
 }
 
 func TestPasswordDenialsMatch(t *testing.T) {
@@ -169,9 +165,7 @@ func TestPasswordDenialsMatch(t *testing.T) {
 		best := time.Duration(1 << 62)
 		for range 3 {
 			start := time.Now()
-			if err := s.SignInPassword(httptest.NewRecorder(), get(nil), username, pw); err != account.ErrDenied {
-				t.Fatalf("%s: got %v, want ErrDenied", username, err)
-			}
+			expectRefused(t, s.SignInPassword(httptest.NewRecorder(), get(nil), username, pw), account.ReasonCredentials)
 			best = min(best, time.Since(start))
 		}
 		return best

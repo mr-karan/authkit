@@ -36,6 +36,24 @@ var (
 	ErrUnavailable = errors.New("account: unavailable")
 )
 
+// RefusedError reports a refused sign-in with the same stable Reason recorded
+// on EventLoginFailed. It matches errors.Is(err, ErrDenied) and carries no
+// account, credential, or provider data.
+type RefusedError struct {
+	Reason Reason
+}
+
+func (e *RefusedError) Error() string {
+	if e == nil || e.Reason == "" {
+		return ErrDenied.Error()
+	}
+	return ErrDenied.Error() + ": " + string(e.Reason)
+}
+
+func (e *RefusedError) Unwrap() error { return ErrDenied }
+
+func refused(reason Reason) error { return &RefusedError{Reason: reason} }
+
 // RateLimits configures form throttling. Zero fields use defaults:
 // ratelimit.NewMemory, RemoteAddr with IPv6 grouped by /64, 1 minute window,
 // 20 form submissions per client, 10 password sign-in attempts per normalized

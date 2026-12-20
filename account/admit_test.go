@@ -24,6 +24,14 @@ var errRefused = errors.New("not in an allowed group")
 
 const issuer = "https://idp.example"
 
+func expectRefused(t *testing.T, err error, want account.Reason) {
+	t.Helper()
+	var re *account.RefusedError
+	if !errors.Is(err, account.ErrDenied) || !errors.As(err, &re) || re.Reason != want {
+		t.Fatalf("got %v, want RefusedError{Reason: %q}", err, want)
+	}
+}
+
 func TestAdmitOIDC(t *testing.T) {
 	ctx := t.Context()
 	rec := &recorder{}
@@ -97,14 +105,18 @@ func TestAdmitOIDC(t *testing.T) {
 	if _, err := as("refused"); !errors.Is(err, errRefused) || calls.Load() != 1 {
 		t.Fatalf("refusal returned %v", err)
 	}
-	rec.expect(t, now, "login_failed/oidc/refused/")
+	var re *account.RefusedError
+	if _, err := as("refused"); errors.As(err, &re) {
+		t.Fatalf("custom admit error wrapped as RefusedError: %v", err)
+	}
+	rec.expect(t, now, "login_failed/oidc/refused/", "login_failed/oidc/refused/")
 	if _, err := s.LookupID(ctx, "refused"); err != account.ErrDenied {
 		t.Fatal("refused identity stored")
 	}
 
 	next = account.Admission{Username: "pat", Role: "member"}
-	if _, err := as("s-2"); err != account.ErrDenied {
-		t.Fatalf("unprovisioned identity: %v", err)
+	if _, err := as("s-2"); true {
+		expectRefused(t, err, account.ReasonNotProvisioned)
 	}
 	rec.expect(t, now, "login_failed/oidc/not_provisioned/")
 	check(t, s.ProvisionOIDC(ctx, "pat", "", "member", oidcID("s-2")))
@@ -153,15 +165,13 @@ func TestAdmitOIDC(t *testing.T) {
 		{Username: "ok", Role: "member", Groups: []string{"bad\x00group"}, Create: true},
 	} {
 		next = a
-		if _, err := as("s-6"); err != account.ErrDenied {
-			t.Fatalf("%+v: got %v, want ErrDenied", a, err)
-		}
+		_, err := as("s-6")
+		expectRefused(t, err, account.ReasonInvalidAdmission)
 		rec.expect(t, now, "login_failed/oidc/invalid_admission/")
 	}
 	next = account.Admission{Role: "owner"}
-	if _, err := as("s-1"); err != account.ErrDenied {
-		t.Fatal("unknown role accepted for an existing account")
-	}
+	_, err = as("s-1")
+	expectRefused(t, err, account.ReasonInvalidAdmission)
 	rec.take(t, now)
 
 	sam, err := s.LookupID(ctx, "sam")
@@ -169,9 +179,8 @@ func TestAdmitOIDC(t *testing.T) {
 	check(t, s.Disable(ctx, sam))
 	rec.take(t, now)
 	next = account.Admission{Role: "admin", Create: true}
-	if _, err := as("s-1"); err != account.ErrDenied {
-		t.Fatal("disabled account admitted")
-	}
+	_, err = as("s-1")
+	expectRefused(t, err, account.ReasonDisabled)
 	rec.expect(t, now, "login_failed/oidc/disabled/sam")
 
 	next = account.Admission{Username: "racer", Role: "member", Create: true}

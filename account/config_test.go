@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -375,5 +376,43 @@ func TestSameStoreKeepsAtomicFastPath(t *testing.T) {
 	w2 := wrapStore{stubStore: newStub(), meta: []int{1}}
 	if sameStore(w1, w2) {
 		t.Fatal("expected distinct non-comparable wrappers not to match")
+	}
+}
+
+func TestRefusedErrorChangedAndUnknownRole(t *testing.T) {
+	const origin = "https://app.example"
+	ctx := t.Context()
+	roles := map[string][]string{"member": {"view"}}
+	id := login.Identity{Issuer: "https://idp.example", Subject: "s-1"}
+
+	st := &roleRaceStore{stubStore: newStub()}
+	s, err := New(Config{Store: st, Origin: origin, CookieName: "test", Passwords: true, Roles: roles})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ProvisionOIDC(ctx, "bob", "", "member", id.ExternalID()); err != nil {
+		t.Fatal(err)
+	}
+	st.onGetByOIDC = func(ctx context.Context, uid string) {
+		_, _ = st.SetDisabled(ctx, uid, true)
+	}
+	err = s.SignInOIDC(httptest.NewRecorder(), httptest.NewRequest("GET", origin+"/", nil), id)
+	var re *RefusedError
+	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonChanged {
+		t.Fatalf("SignInOIDC race got %v, want RefusedError{Reason: %q}", err, ReasonChanged)
+	}
+
+	// Unknown role via SignInPassword.
+	uid, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", "long-enough-password-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetRole(ctx, uid, "retired"); err != nil {
+		t.Fatal(err)
+	}
+	err = s.SignInPassword(httptest.NewRecorder(), httptest.NewRequest("GET", origin+"/", nil), "alice", "long-enough-password-1")
+	re = nil
+	if !errors.Is(err, ErrDenied) || !errors.As(err, &re) || re.Reason != ReasonUnknownRole {
+		t.Fatalf("SignInPassword unknown role got %v, want RefusedError{Reason: %q}", err, ReasonUnknownRole)
 	}
 }

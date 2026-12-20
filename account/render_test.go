@@ -38,13 +38,13 @@ func TestRender(t *testing.T) {
 	}
 
 	p := open("/auth/login?next=" + url.QueryEscape("/app/reports?x=1"))
-	if p.Kind != "login" || p.Next != "/app/reports?x=1" || !p.Passwords || !p.Recovery || p.Title == "" {
+	if p.Kind != PageLogin || p.Next != "/app/reports?x=1" || !p.Passwords || !p.Recovery || p.Title == "" {
 		t.Fatalf("login page %+v", p)
 	}
 	if p = open("/auth/login?next=//evil.example/app"); p.Next != "/app/home" {
 		t.Fatalf("unsafe next shown: %q", p.Next)
 	}
-	if p = open("/auth/logout"); p.Kind != "logout" {
+	if p = open("/auth/logout"); p.Kind != PageLogout {
 		t.Fatalf("logout page %+v", p)
 	}
 	invite, again := open("/auth/invite"), open("/auth/invite")
@@ -79,7 +79,7 @@ func TestRender(t *testing.T) {
 		t.Fatalf("invalid form page %+v", p)
 	}
 	post(t, h, "/auth/forgot", url.Values{"email": {"nobody@example.org"}}, nil, 202)
-	if p = last(); p.Kind != "forgot" || p.Status != 202 || p.Message == "" {
+	if p = last(); p.Kind != PageForgot || p.Status != 202 || p.Message == "" {
 		t.Fatalf("forgot page %+v", p)
 	}
 
@@ -98,7 +98,7 @@ func TestRender(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		guard.ServeHTTP(w, r)
-		if p = last(); w.Code != c.status || p.Kind != "error" || p.Status != c.status || p.Next != c.next {
+		if p = last(); w.Code != c.status || p.Kind != PageError || p.Status != c.status || p.Next != c.next {
 			t.Fatalf("%s guard: %d %+v", c.method, w.Code, p)
 		}
 	}

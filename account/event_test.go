@@ -37,7 +37,7 @@ func (r *recorder) take(t *testing.T, now time.Time) []string {
 		if !e.Time.Equal(now) {
 			t.Fatalf("%s at %v, want %v", e.Kind, e.Time, now)
 		}
-		out = append(out, strings.Join([]string{e.Kind, e.Method, e.Reason, e.Username}, "/"))
+		out = append(out, strings.Join([]string{string(e.Kind), e.Method, string(e.Reason), e.Username}, "/"))
 	}
 	r.events = nil
 	return out
@@ -157,5 +157,30 @@ func (i inbox) read2(t *testing.T, subject string, n int) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("mail timeout")
 		}
+	}
+}
+
+// A sign-in that loses a race with RevokeAll, a password change or a
+// disabled account reports that the account changed. A role that is no
+// longer configured reports unknown_role. Neither sets a cookie.
+func TestSignInRace(t *testing.T) {
+	ctx := t.Context()
+	s := local(t, database(t, false))
+	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", rand.Text())
+	check(t, err)
+	check(t, s.RevokeAll(ctx, id))
+	w := httptest.NewRecorder()
+	e := Event{Method: "password", Reason: ReasonCredentials}
+	if err := s.start(w, get(nil), credential{id: id, revision: 1}, &e); err != ErrDenied || e.Reason != ReasonChanged {
+		t.Fatalf("stale revision: %v, reason %q", err, e.Reason)
+	}
+	_, err = s.db.Exec(`UPDATE authkit_users SET role='retired' WHERE id=$1`, id)
+	check(t, err)
+	e = Event{Method: "password", Reason: ReasonCredentials}
+	if err := s.start(w, get(nil), credential{id: id, revision: 2}, &e); err != ErrDenied || e.Reason != ReasonUnknownRole {
+		t.Fatalf("unknown role: %v, reason %q", err, e.Reason)
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("refused sign-in set a cookie")
 	}
 }

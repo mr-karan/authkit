@@ -1,0 +1,173 @@
+package accountcli_test
+
+import (
+	"bytes"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accountcli"
+	_ "modernc.org/sqlite"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func service(t *testing.T) *account.Service {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
+	check(t, err)
+	t.Cleanup(func() { db.Close() })
+	for _, step := range account.Migrations {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	s, err := account.New(account.Config{DB: db, Origin: "https://app.example", CookieName: "app", Passwords: true,
+		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}}})
+	check(t, err)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestRun(t *testing.T) {
+	ctx := t.Context()
+	s := service(t)
+	var out bytes.Buffer
+	var secrets []string
+	run := func(stdin string, args ...string) error {
+		t.Helper()
+		err := accountcli.Run(ctx, s, args, strings.NewReader(stdin), &out)
+		for _, secret := range secrets {
+			if strings.Contains(out.String(), secret) || (err != nil && strings.Contains(err.Error(), secret)) {
+				t.Fatalf("%v printed a secret", args)
+			}
+		}
+		return err
+	}
+	signIn := func(username, password string) error {
+		return s.SignInPassword(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), username, password)
+	}
+	password := func() string { p := rand.Text(); secrets = append(secrets, p); return p }
+
+	first := password()
+	check(t, run(first+"\n", "add", "--role", "admin", "--email", "alice@example.org", "--password-stdin", "alice"))
+	check(t, signIn("alice", first))
+	if !strings.Contains(out.String(), "alice") {
+		t.Fatalf("add printed %q", out.String())
+	}
+
+	// Flags may follow the username, as in a container entrypoint.
+	if err := run(password(), "add", "alice", "--role", "admin", "--email", "other@example.org", "--password-stdin"); !errors.Is(err, account.ErrConflict) {
+		t.Fatalf("duplicate add: %v", err)
+	}
+	check(t, run(password(), "add", "alice", "--role", "admin", "--email", "alice@example.org", "--password-stdin", "--if-absent"))
+	check(t, signIn("alice", first))
+
+	file := filepath.Join(t.TempDir(), "password")
+	second := password()
+	check(t, os.WriteFile(file, []byte(second+"\r\n"), 0o600))
+	check(t, run("", "add", "--role", "member", "--email", "bob@example.org", "--password-file", file, "bob"))
+	check(t, signIn("bob", second))
+
+	third := password()
+	check(t, run(third, "passwd", "--password-stdin", "alice"))
+	if signIn("alice", first) == nil {
+		t.Fatal("old password still works")
+	}
+	check(t, signIn("alice", third))
+
+	check(t, run("", "add", "--role", "member", "--oidc-issuer", "https://idp.example", "--oidc-subject", "s-1", "sam"))
+	check(t, run("", "role", "bob", "admin"))
+	check(t, run("", "disable", "bob"))
+	if signIn("bob", second) == nil {
+		t.Fatal("disabled account signed in")
+	}
+	check(t, run("", "enable", "bob"))
+	check(t, run("", "revoke", "bob"))
+
+	out.Reset()
+	check(t, run("", "list"))
+	listing := out.String()
+	for _, want := range []string{"USERNAME", "alice", "admin", "bob", "sam", "oidc", "local", "bob@example.org"} {
+		if !strings.Contains(listing, want) {
+			t.Fatalf("list lacks %q:\n%s", want, listing)
+		}
+	}
+	if strings.Contains(listing, "argon2") {
+		t.Fatal("list printed a hash")
+	}
+	check(t, run("", "delete", "bob"))
+	if _, err := s.LookupID(ctx, "bob"); err == nil {
+		t.Fatal("bob not deleted")
+	}
+
+	for _, args := range [][]string{
+		{"role", "ghost", "admin"},
+		{"disable", "ghost"},
+		{"delete", "ghost"},
+		{"passwd", "--password-stdin", "ghost"},
+		{"role", "alice", "owner"},
+		{"passwd", "--password-stdin", "sam"},
+	} {
+		if err := run(password(), args...); err == nil || errors.Is(err, accountcli.ErrUsage) {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if err := run("short", "passwd", "--password-stdin", "alice"); !errors.Is(err, account.ErrPassword) {
+		t.Fatalf("short password: %v", err)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	s := service(t)
+	secret := rand.Text()
+	for _, args := range [][]string{
+		nil,
+		{"frobnicate"},
+		{"add", "--password=" + secret, "--role", "member", "--email", "a@example.org", "alice"},
+		{"add", "--password", secret, "--role", "member", "--email", "a@example.org", "alice"},
+		{"add", "--role", "member", "--email", "a@example.org", "alice", secret},
+		{"add", "--role", "member", "--email", "a@example.org", "alice"},
+		{"add", "--role", "member", "--email", "a@example.org", "--password-stdin", "--password-file", "x", "alice"},
+		{"add", "--email", "a@example.org", "--password-stdin", "alice"},
+		{"add", "--role", "member", "--password-stdin", "alice"},
+		{"add", "--role", "member", "--oidc-issuer", "https://idp.example", "alice"},
+		{"add", "--role", "member", "--oidc-issuer", "https://idp.example", "--oidc-subject", "s", "--password-stdin", "alice"},
+		{"passwd", "alice"},
+		{"role", "alice"},
+		{"list", "extra"},
+	} {
+		var out bytes.Buffer
+		err := accountcli.Run(t.Context(), s, args, strings.NewReader(secret), &out)
+		if !errors.Is(err, accountcli.ErrUsage) {
+			t.Fatalf("%v: got %v, want ErrUsage", args, err)
+		}
+		if strings.Contains(err.Error()+out.String(), secret) {
+			t.Fatalf("%v echoed an argument", args)
+		}
+	}
+	var out bytes.Buffer
+	check(t, accountcli.Run(t.Context(), s, []string{"help"}, nil, &out))
+	if !strings.Contains(out.String(), "--password-stdin") {
+		t.Fatalf("help printed %q", out.String())
+	}
+
+	// A terminal would echo the password, so a character device is refused.
+	tty, err := os.Open(os.DevNull)
+	check(t, err)
+	defer tty.Close()
+	if err := accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org",
+		"--password-stdin", "alice"}, tty, &out); err == nil {
+		t.Fatal("read a password from a character device")
+	}
+}

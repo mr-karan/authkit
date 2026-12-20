@@ -253,3 +253,47 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 		t.Fatal("application foreign key lost")
 	}
 }
+
+// A fresh install has no accounts, so the rebuild cannot touch application
+// rows. Both steps apply in one go with foreign keys on.
+func TestSQLiteFreshInstallWithForeignKeys(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "app.db")+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
+	check(t, err)
+	defer db.Close()
+	for _, q := range []string{
+		SQLiteMigrations[0],
+		`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
+		`INSERT INTO reports (id,owner) VALUES (1,NULL),(2,NULL)`,
+	} {
+		_, err := db.Exec(q)
+		check(t, err)
+	}
+	tx, err := db.Begin()
+	check(t, err)
+	_, err = tx.Exec(SQLiteMigrations[1])
+	check(t, err)
+	check(t, tx.Commit())
+
+	var broken, reports int
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&broken))
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM reports`).Scan(&reports))
+	if broken != 0 || reports != 2 {
+		t.Fatalf("%d broken foreign keys, %d reports", broken, reports)
+	}
+	// The application's foreign key still acts on the rebuilt table.
+	for _, q := range []string{
+		`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','a@example.org','admin','h')`,
+		`INSERT INTO reports (id,owner) VALUES (3,'u1')`,
+		`DELETE FROM authkit_users WHERE id='u1'`,
+	} {
+		_, err := db.Exec(q)
+		check(t, err)
+	}
+	check(t, db.QueryRow(`SELECT COUNT(*) FROM reports`).Scan(&reports))
+	if reports != 2 {
+		t.Fatalf("cascade left %d reports, want 2", reports)
+	}
+	if _, err := db.Exec(`INSERT INTO reports (id,owner) VALUES (4,'ghost')`); err == nil {
+		t.Fatal("foreign key not enforced after the rebuild")
+	}
+}

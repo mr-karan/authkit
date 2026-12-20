@@ -115,7 +115,7 @@ func open(t *testing.T, postgres bool) *sql.DB {
 
 func service(t *testing.T, db *sql.DB, mail Mailer) *Service {
 	t.Helper()
-	s, err := New(Config{DB: db, Origin: origin, CookieName: "test", Mailer: mail,
+	s, err := New(Config{DB: db, Origin: origin, CookieName: "test", Mailer: mail, Passwords: mail != nil,
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit", "accounts.invite.member"}}})
 	check(t, err)
 	t.Cleanup(s.Close)

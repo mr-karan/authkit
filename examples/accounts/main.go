@@ -60,8 +60,10 @@ func run() error {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	// Only this disposable demo database is initialized by the program.
-	if _, err = db.ExecContext(ctx, account.Schema); err != nil {
-		return err
+	for _, step := range account.Migrations {
+		if _, err = db.ExecContext(ctx, step); err != nil {
+			return err
+		}
 	}
 
 	accounts, err := account.New(account.Config{

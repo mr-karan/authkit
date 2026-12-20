@@ -8,9 +8,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"encoding/base64"
 	"errors"
+	"io/fs"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -22,10 +23,29 @@ import (
 	"github.com/mr-karan/authkit/login"
 )
 
-// Schema is the application-managed initial migration. New never executes it.
-//
-//go:embed schema.sql
-var Schema string
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// Migrations lists the schema steps for SQLite 3.35+ and PostgreSQL in order.
+// Apply each step once, in its own transaction, through the application's
+// migration runner, and record how many steps ran. A new release only appends
+// steps, so an upgrade applies the steps past that count. New never executes
+// or checks them. The same SQL ships as account/migrations/*.sql for review.
+var Migrations = func() []string {
+	names, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		panic(err)
+	}
+	steps := make([]string, len(names))
+	for i, name := range names {
+		b, err := migrations.ReadFile(name)
+		if err != nil {
+			panic(err)
+		}
+		steps[i] = string(b)
+	}
+	return steps
+}()
 
 var (
 	// ErrDenied covers invalid credentials, ineligible users and invalid links.

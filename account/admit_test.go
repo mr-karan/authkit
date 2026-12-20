@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -24,9 +25,14 @@ var errRefused = errors.New("not in an allowed group")
 const issuer = "https://idp.example"
 
 func TestAdmitOIDC(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { admission(t, database(t, false)) })
+	t.Run("postgres", func(t *testing.T) { admission(t, database(t, true)) })
+}
+
+func admission(t *testing.T, db *sql.DB) {
 	ctx := t.Context()
 	rec := &recorder{}
-	s, err := New(Config{DB: database(t, false), Origin: origin, CookieName: "test", Passwords: true,
+	s, err := New(Config{DB: db, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}}, OnEvent: rec.add})
 	check(t, err)
 	t.Cleanup(s.Close)

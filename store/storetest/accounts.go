@@ -80,13 +80,13 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		}
 
 		// UpdateOIDC enforces email uniqueness and clears groups when empty.
-		if _, err := st.UpdateOIDC(ctx, sam.ID, "alice@example.org", "member", nil); !errors.Is(err, account.ErrConflict) {
+		if _, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "alice@example.org", Role: "member"}); !errors.Is(err, account.ErrConflict) {
 			t.Fatalf("UpdateOIDC email clash: %v", err)
 		}
-		if _, err := st.UpdateOIDC(ctx, alice.ID, "alice@example.org", "admin", nil); !errors.Is(err, account.ErrNotFound) {
+		if _, err := st.UpdateOIDC(ctx, alice.ID, account.OIDCUpdate{SetEmail: true, Email: "alice@example.org", Role: "admin"}); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("UpdateOIDC on local user: %v", err)
 		}
-		rev, err := st.UpdateOIDC(ctx, sam.ID, "sam@example.org", "admin", nil)
+		rev, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam@example.org", Role: "admin"})
 		check(t, err)
 		gotSam, err := st.GetByOIDC(ctx, sam.Issuer, sam.Subject)
 		check(t, err)
@@ -108,12 +108,12 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 		if name != "alice" {
 			t.Fatalf("Disable username %q", name)
 		}
-		if _, err := st.UpdateOIDC(ctx, sam.ID, "sam2@example.org", "member", []string{"g"}); err != nil {
+		if _, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam2@example.org", Role: "member", Groups: []string{"g"}}); err != nil {
 			t.Fatal(err)
 		}
 		_, err = st.SetDisabled(ctx, sam.ID, true)
 		check(t, err)
-		if _, err := st.UpdateOIDC(ctx, sam.ID, "sam3@example.org", "member", nil); !errors.Is(err, account.ErrNotFound) {
+		if _, err := st.UpdateOIDC(ctx, sam.ID, account.OIDCUpdate{SetEmail: true, Email: "sam3@example.org", Role: "member"}); !errors.Is(err, account.ErrNotFound) {
 			t.Fatalf("UpdateOIDC disabled user: %v", err)
 		}
 		got, err = st.GetByID(ctx, alice.ID)
@@ -175,9 +175,9 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			t.Fatalf("expired GetSession: %v", err)
 		}
 
-		if starter, ok := st.(account.SessionStarter); ok {
+		if atomic, ok := st.(account.AtomicSessionStore); ok {
 			s2 := account.Session{Digest: "d2", UserID: "u1", Revision: 1, Expires: now.Add(time.Hour)}
-			u, err := starter.StartSession(ctx, s2, "d1")
+			u, err := atomic.StartSession(ctx, s2, "d1")
 			check(t, err)
 			if u.Username != "alice" {
 				t.Fatalf("StartSession user: %+v", u)
@@ -185,23 +185,21 @@ func TestAccounts(t *testing.T, open func(t *testing.T) (account.Store, account.
 			if _, err := ss.GetSession(ctx, "d1", now); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("replaced session survived: %v", err)
 			}
-			if _, err := starter.StartSession(ctx, account.Session{Digest: "d3", UserID: "u1", Revision: 99, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
+			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d3", UserID: "u1", Revision: 99, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("StartSession stale revision: %v", err)
 			}
-			if auth, ok := st.(account.SessionAuthenticator); ok {
-				au, err := auth.AuthenticateSession(ctx, "d2", now)
-				check(t, err)
-				if au.ID != "u1" {
-					t.Fatalf("AuthenticateSession: %+v", au)
-				}
-				if _, err := auth.AuthenticateSession(ctx, "d2", now.Add(time.Hour)); !errors.Is(err, account.ErrNotFound) {
-					t.Fatalf("expired AuthenticateSession: %v", err)
-				}
-				_, err = st.BumpRevision(ctx, "u1")
-				check(t, err)
-				if _, err := auth.AuthenticateSession(ctx, "d2", now); !errors.Is(err, account.ErrNotFound) {
-					t.Fatalf("revoked AuthenticateSession: %v", err)
-				}
+			au, err := atomic.AuthenticateSession(ctx, "d2", now)
+			check(t, err)
+			if au.ID != "u1" {
+				t.Fatalf("AuthenticateSession: %+v", au)
+			}
+			if _, err := atomic.AuthenticateSession(ctx, "d2", now.Add(time.Hour)); !errors.Is(err, account.ErrNotFound) {
+				t.Fatalf("expired AuthenticateSession: %v", err)
+			}
+			_, err = st.BumpRevision(ctx, "u1")
+			check(t, err)
+			if _, err := atomic.AuthenticateSession(ctx, "d2", now); !errors.Is(err, account.ErrNotFound) {
+				t.Fatalf("revoked AuthenticateSession: %v", err)
 			}
 		}
 

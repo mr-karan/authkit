@@ -48,11 +48,10 @@ func NewAccounts() *Accounts {
 }
 
 var (
-	_ account.Store                = (*Accounts)(nil)
-	_ account.SessionStore         = (*Accounts)(nil)
-	_ account.LinkStore            = (*Accounts)(nil)
-	_ account.SessionAuthenticator = (*Accounts)(nil)
-	_ account.SessionStarter       = (*Accounts)(nil)
+	_ account.Store              = (*Accounts)(nil)
+	_ account.SessionStore       = (*Accounts)(nil)
+	_ account.LinkStore          = (*Accounts)(nil)
+	_ account.AtomicSessionStore = (*Accounts)(nil)
 )
 
 func (a *Accounts) conflictLocked(u account.StoredUser, excludeID string) bool {
@@ -170,7 +169,7 @@ func (a *Accounts) List(ctx context.Context) ([]account.StoredUser, error) {
 	return out, nil
 }
 
-func (a *Accounts) UpdateOIDC(ctx context.Context, id, email, role string, groups []string) (int64, error) {
+func (a *Accounts) UpdateOIDC(ctx context.Context, id string, upd account.OIDCUpdate) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -180,19 +179,23 @@ func (a *Accounts) UpdateOIDC(ctx context.Context, id, email, role string, group
 	if !ok || mu.user.Issuer == "" || mu.user.Disabled {
 		return 0, account.ErrNotFound
 	}
-	if email != "" {
+	if upd.SetEmail && upd.Email != "" {
 		for oid, other := range a.users {
-			if oid != id && other.user.Email == email {
+			if oid != id && other.user.Email == upd.Email {
 				return 0, account.ErrConflict
 			}
 		}
 	}
-	mu.user.Email = email
-	mu.user.Role = role
-	if len(groups) == 0 {
+	if upd.SetEmail {
+		mu.user.Email = upd.Email
+	}
+	if upd.Role != "" {
+		mu.user.Role = upd.Role
+	}
+	if len(upd.Groups) == 0 {
 		mu.user.Groups = nil
 	} else {
-		mu.user.Groups = slices.Clone(groups)
+		mu.user.Groups = slices.Clone(upd.Groups)
 	}
 	return mu.user.Revision, nil
 }
@@ -342,6 +345,20 @@ func (a *Accounts) DeleteUserSessions(ctx context.Context, userID string) error 
 }
 
 func (a *Accounts) PurgeSessions(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for d, s := range a.sessions {
+		if !s.Expires.After(now) {
+			delete(a.sessions, d)
+		}
+	}
+	return nil
+}
+
+func (a *Accounts) PurgeStaleSessions(ctx context.Context, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -74,7 +74,7 @@ func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Id
 		e.UserID, e.Username, e.Reason, err = u.ID, u.Username, ReasonDisabled, ErrDenied
 	default:
 		e.UserID, e.Username = u.ID, u.Username
-		rev, uerr := s.store.UpdateOIDC(ctx, u.ID, u.Email, u.Role, nil)
+		rev, uerr := s.store.UpdateOIDC(ctx, u.ID, OIDCUpdate{})
 		switch {
 		case errors.Is(uerr, ErrNotFound):
 			e.Reason, err = ReasonChanged, ErrDenied
@@ -107,6 +107,66 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	return err
 }
 
+func (s *Service) persistSession(ctx context.Context, sess Session, replaceDigest string, e *Event) (StoredUser, error) {
+	if s.atomic != nil {
+		u, err := s.atomic.StartSession(ctx, sess, replaceDigest)
+		if errors.Is(err, ErrNotFound) {
+			e.Reason = ReasonChanged
+			return StoredUser{}, ErrDenied
+		}
+		if err != nil {
+			return StoredUser{}, ErrUnavailable
+		}
+		if s.roles[u.Role] == nil {
+			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+			e.Reason = ReasonUnknownRole
+			return StoredUser{}, ErrDenied
+		}
+		return u, nil
+	}
+	return s.persistSplitSession(ctx, sess, replaceDigest, e)
+}
+
+func (s *Service) persistSplitSession(ctx context.Context, sess Session, replaceDigest string, e *Event) (StoredUser, error) {
+	u, err := s.store.GetByID(ctx, sess.UserID)
+	if errors.Is(err, ErrNotFound) || (err == nil && (u.Disabled || u.Revision != sess.Revision)) {
+		e.Reason = ReasonChanged
+		return StoredUser{}, ErrDenied
+	}
+	if err != nil {
+		return StoredUser{}, ErrUnavailable
+	}
+	if s.roles[u.Role] == nil {
+		e.Reason = ReasonUnknownRole
+		return StoredUser{}, ErrDenied
+	}
+	if err := s.sessions.CreateSession(ctx, sess); err != nil {
+		return StoredUser{}, ErrUnavailable
+	}
+	// Recheck after writing to the session store so a concurrent disable,
+	// revocation, or role removal cannot leave a live cookie behind.
+	u2, err := s.store.GetByID(ctx, sess.UserID)
+	if err != nil || u2.Disabled || u2.Revision != sess.Revision || s.roles[u2.Role] == nil {
+		_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return StoredUser{}, ErrUnavailable
+		}
+		if err == nil && !u2.Disabled && u2.Revision == sess.Revision && s.roles[u2.Role] == nil {
+			e.Reason = ReasonUnknownRole
+		} else {
+			e.Reason = ReasonChanged
+		}
+		return StoredUser{}, ErrDenied
+	}
+	if replaceDigest != "" && replaceDigest != sess.Digest {
+		if _, err := s.sessions.DeleteSession(ctx, replaceDigest); err != nil && !errors.Is(err, ErrNotFound) {
+			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+			return StoredUser{}, ErrUnavailable
+		}
+	}
+	return u2, nil
+}
+
 // start rotates the browser's session and reports the login. When the
 // account changed since c was read, it sets the reason for the caller's
 // login_failed event.
@@ -123,63 +183,10 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e 
 	if old := s.cookieValue(r); old != "" {
 		replaceDigest = digest(old)
 	}
-
-	var u StoredUser
-	var err error
-	if s.startFast != nil {
-		u, err = s.startFast.StartSession(ctx, sess, replaceDigest)
-		if errors.Is(err, ErrNotFound) {
-			e.Reason = ReasonChanged
-			return ErrDenied
-		}
-		if err != nil {
-			return ErrUnavailable
-		}
-		if s.roles[u.Role] == nil {
-			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
-			e.Reason = ReasonUnknownRole
-			return ErrDenied
-		}
-	} else {
-		u, err = s.store.GetByID(ctx, c.id)
-		if errors.Is(err, ErrNotFound) || (err == nil && (u.Disabled || u.Revision != c.revision)) {
-			e.Reason = ReasonChanged
-			return ErrDenied
-		}
-		if err != nil {
-			return ErrUnavailable
-		}
-		if s.roles[u.Role] == nil {
-			e.Reason = ReasonUnknownRole
-			return ErrDenied
-		}
-		if err := s.sessions.CreateSession(ctx, sess); err != nil {
-			return ErrUnavailable
-		}
-		// Recheck after writing to the session store so a concurrent disable,
-		// revocation, or role removal cannot leave a live cookie behind.
-		u2, err := s.store.GetByID(ctx, c.id)
-		if err != nil || u2.Disabled || u2.Revision != c.revision || s.roles[u2.Role] == nil {
-			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
-			if err != nil && !errors.Is(err, ErrNotFound) {
-				return ErrUnavailable
-			}
-			if err == nil && !u2.Disabled && u2.Revision == c.revision && s.roles[u2.Role] == nil {
-				e.Reason = ReasonUnknownRole
-			} else {
-				e.Reason = ReasonChanged
-			}
-			return ErrDenied
-		}
-		u = u2
-		if replaceDigest != "" {
-			if _, err := s.sessions.DeleteSession(ctx, replaceDigest); err != nil && !errors.Is(err, ErrNotFound) {
-				_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
-				return ErrUnavailable
-			}
-		}
+	u, err := s.persistSession(ctx, sess, replaceDigest, e)
+	if err != nil {
+		return err
 	}
-
 	e.Role, e.Username = u.Role, u.Username
 	s.setCookie(w, raw)
 	ev := *e
@@ -190,6 +197,7 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e 
 
 // Logout invalidates the presented session. Call only after CSRF checks.
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
+	var emitLogout *Event
 	if raw := s.cookieValue(r); raw != "" {
 		uid, err := s.sessions.DeleteSession(r.Context(), digest(raw))
 		if err != nil && !errors.Is(err, ErrNotFound) {
@@ -200,10 +208,13 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 			if u, uerr := s.store.GetByID(r.Context(), uid); uerr == nil {
 				username = u.Username
 			}
-			defer s.emit(r.Context(), Event{Kind: EventLogout, UserID: uid, Username: username})
+			emitLogout = &Event{Kind: EventLogout, UserID: uid, Username: username}
 		}
 	}
 	s.setCookie(w, "")
+	if emitLogout != nil {
+		s.emit(r.Context(), *emitLogout)
+	}
 	return nil
 }
 
@@ -217,8 +228,8 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 	now := s.now()
 	var su StoredUser
 	var err error
-	if s.authFast != nil {
-		su, err = s.authFast.AuthenticateSession(ctx, digest(raw), now)
+	if s.atomic != nil {
+		su, err = s.atomic.AuthenticateSession(ctx, digest(raw), now)
 	} else {
 		sess, serr := s.sessions.GetSession(ctx, digest(raw), now)
 		if serr != nil {

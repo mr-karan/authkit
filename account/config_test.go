@@ -46,12 +46,18 @@ func (s *stubStore) GetByOIDC(_ context.Context, issuer, subject string) (Stored
 	return StoredUser{}, ErrNotFound
 }
 func (s *stubStore) List(context.Context) ([]StoredUser, error) { return nil, nil }
-func (s *stubStore) UpdateOIDC(_ context.Context, id, email, role string, groups []string) (int64, error) {
+func (s *stubStore) UpdateOIDC(_ context.Context, id string, upd OIDCUpdate) (int64, error) {
 	u, ok := s.users[id]
 	if !ok {
 		return 0, ErrNotFound
 	}
-	u.Email, u.Role, u.Groups = email, role, groups
+	if upd.SetEmail {
+		u.Email = upd.Email
+	}
+	if upd.Role != "" {
+		u.Role = upd.Role
+	}
+	u.Groups = upd.Groups
 	s.users[id] = u
 	return u.Revision, nil
 }

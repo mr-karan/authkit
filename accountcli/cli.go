@@ -137,14 +137,14 @@ func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Read
 			}
 		}
 		if err != nil {
-			return failure("add", "", err, "invalid username, email, role or identity")
+			return failure("add", "", err, "invalid username, email, role or identity", svc.MinPasswordLength())
 		}
 		return say(stdout, "created %s\n", names[0])
 	}
 
 	id, err := svc.LookupID(ctx, names[0])
 	if err != nil {
-		return failure(cmd, "", err, "no such account")
+		return failure(cmd, "", err, "no such account", svc.MinPasswordLength())
 	}
 	var done string
 	switch cmd {
@@ -168,7 +168,7 @@ func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Read
 	if err != nil {
 		reasons := map[string]string{"passwd": "not a local account", "role": "unknown role or pending account",
 			"enable": "account is not disabled"}
-		return failure(cmd, names[0], err, reasons[cmd])
+		return failure(cmd, names[0], err, reasons[cmd], svc.MinPasswordLength())
 	}
 	return say(stdout, "%s %s\n", done, names[0])
 }
@@ -201,13 +201,13 @@ func say(w io.Writer, format string, args ...any) error {
 
 // failure explains an account error. Pass a username only once it names an
 // account: an unknown one may be a password typed in the wrong place.
-func failure(cmd, username string, err error, denied string) error {
+func failure(cmd, username string, err error, denied string, minPasswordLen int) error {
 	reason := "account storage unavailable"
 	switch {
 	case errors.Is(err, account.ErrConflict):
 		reason = "username, email or identity already in use"
 	case errors.Is(err, account.ErrPassword):
-		reason = "password rejected: use at least 15 characters and avoid blocked passwords"
+		reason = fmt.Sprintf("password rejected: use at least %d characters and avoid blocked passwords", minPasswordLen)
 	case errors.Is(err, account.ErrDenied) && denied != "":
 		reason = denied
 	case errors.Is(err, account.ErrDenied):
@@ -259,7 +259,7 @@ func devNull(f *os.File) bool {
 func list(ctx context.Context, svc *account.Service, stdout io.Writer) error {
 	records, err := svc.List(ctx)
 	if err != nil {
-		return failure("list", "", err, "")
+		return failure("list", "", err, "", svc.MinPasswordLength())
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "USERNAME\tROLE\tKIND\tSTATE\tEMAIL")

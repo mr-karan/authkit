@@ -18,7 +18,7 @@ type Limiter interface {
 
 // MemoryConfig configures the in-memory fixed-window Limiter.
 type MemoryConfig struct {
-	// MaxKeys bounds tracked keys. Zero defaults to 8192.
+	// MaxKeys bounds tracked keys. Values <= 0 default to 8192.
 	MaxKeys int
 	// Now returns the current time. Nil defaults to time.Now.
 	Now func() time.Time

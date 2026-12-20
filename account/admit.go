@@ -1,7 +1,6 @@
 package account
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -149,8 +148,12 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 			e.Reason = ReasonDisabled
 			return credential{}, ErrDenied
 		}
-		next := cmp.Or(a.Role, u.Role)
-		rev, err := s.store.UpdateOIDC(ctx, u.ID, a.Email, next, groups)
+		rev, err := s.store.UpdateOIDC(ctx, u.ID, OIDCUpdate{
+			SetEmail: true,
+			Email:    a.Email,
+			Role:     a.Role,
+			Groups:   groups,
+		})
 		if errors.Is(err, ErrNotFound) {
 			e.Reason = ReasonChanged
 			return credential{}, ErrDenied
@@ -162,9 +165,9 @@ func (s *Service) admit(ctx context.Context, id login.Identity, a Admission, e *
 		if err != nil {
 			return credential{}, ErrUnavailable
 		}
-		if next != u.Role {
+		if a.Role != "" && a.Role != u.Role {
 			s.emit(ctx, Event{Kind: EventRoleChanged, Method: "oidc", Reason: ReasonSignIn, UserID: u.ID,
-				Username: u.Username, Issuer: id.Issuer, Subject: id.Subject, Role: next})
+				Username: u.Username, Issuer: id.Issuer, Subject: id.Subject, Role: a.Role})
 		}
 		return credential{id: u.ID, revision: rev}, nil
 	}

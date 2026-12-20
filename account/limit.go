@@ -19,7 +19,11 @@ func defaultClientKey(r *http.Request) string {
 }
 
 func (s *Service) allow(r *http.Request, bucket string, limit int) (bool, time.Duration, error) {
-	return s.charge(r.Context(), bucket+":"+s.clientKey(r), limit)
+	key := s.clientKey(r)
+	if key == "" {
+		key = defaultClientKey(r)
+	}
+	return s.charge(r.Context(), bucket+":"+key, limit)
 }
 
 func (s *Service) charge(ctx context.Context, key string, limit int) (bool, time.Duration, error) {

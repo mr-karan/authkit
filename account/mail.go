@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -15,6 +16,7 @@ type Message struct {
 
 func (Message) String() string               { return "[private account mail]" }
 func (Message) GoString() string             { return "[private account mail]" }
+func (Message) LogValue() slog.Value         { return slog.StringValue("[private account mail]") }
 func (Message) MarshalJSON() ([]byte, error) { return nil, errors.New("account: private mail") }
 
 // MailKind identifies an account email template.
@@ -27,7 +29,7 @@ const (
 )
 
 // MailData supplies fields for Config.FormatMail. Link is empty for
-// MailPasswordChanged and redacted by String, GoString, and MarshalJSON.
+// MailPasswordChanged and redacted by String, GoString, LogValue, and MarshalJSON.
 type MailData struct {
 	Kind     MailKind
 	To       string
@@ -39,6 +41,7 @@ type MailData struct {
 
 func (MailData) String() string               { return "[private account mail data]" }
 func (MailData) GoString() string             { return "[private account mail data]" }
+func (MailData) LogValue() slog.Value         { return slog.StringValue("[private account mail data]") }
 func (MailData) MarshalJSON() ([]byte, error) { return nil, errors.New("account: private mail data") }
 
 // Mailer delivers a message to exactly one recipient. Implementations must be
@@ -126,25 +129,38 @@ func (s *Service) RequestReset(email string) {
 	}
 }
 
+func (s *Service) buildMail(d MailData) Message {
+	m := s.formatMail(d)
+	// Never allow a custom formatter to redirect links or notices to another mailbox.
+	m.To = d.To
+	return m
+}
+
+func (s *Service) runJob(ctx context.Context, j job) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = ErrUnavailable
+		}
+	}()
+	work, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if j.changed {
+		return s.send(work, s.buildMail(MailData{
+			Kind:   MailPasswordChanged,
+			To:     j.address,
+			Origin: s.origin,
+		}))
+	}
+	return s.issueReset(work, j.address)
+}
+
 func (s *Service) worker(ctx context.Context) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case j := <-s.jobs:
-			work, cancel := context.WithTimeout(ctx, 20*time.Second)
-			var err error
-			if j.changed {
-				err = s.send(work, s.formatMail(MailData{
-					Kind:   MailPasswordChanged,
-					To:     j.address,
-					Origin: s.origin,
-				}))
-			} else {
-				err = s.issueReset(work, j.address)
-			}
-			cancel()
-			if err != nil && s.report != nil {
+			if err := s.runJob(ctx, j); err != nil && s.report != nil {
 				s.report(err)
 			}
 		}
@@ -178,7 +194,7 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 	if err != nil {
 		return ErrUnavailable
 	}
-	msg := s.formatMail(MailData{
+	msg := s.buildMail(MailData{
 		Kind:     MailInvite,
 		To:       email,
 		Username: username,
@@ -206,7 +222,7 @@ func (s *Service) issueReset(ctx context.Context, email string) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	return s.deliverLink(ctx, raw, s.formatMail(MailData{
+	return s.deliverLink(ctx, raw, s.buildMail(MailData{
 		Kind:     MailReset,
 		To:       email,
 		Username: username,

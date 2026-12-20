@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -34,6 +35,8 @@ type Attempt struct {
 func (Attempt) String() string { return "[private login attempt]" }
 
 func (Attempt) GoString() string { return "[private login attempt]" }
+
+func (Attempt) LogValue() slog.Value { return slog.StringValue("[private login attempt]") }
 
 // ErrFull means the store cannot accept another live attempt.
 var ErrFull = errors.New("login attempt store full")
@@ -215,11 +218,12 @@ func (c *Client) Finish(ctx context.Context, key string, r Request) (Result, *ht
 	if matches != 1 || binding == "" {
 		return Result{}, nil, p.fail(Denied, "callback", "state_invalid")
 	}
-	a, found, err := c.store.Take(ctx, digest(c.prefix, key, state, binding), c.clock())
+	now := c.clock()
+	a, found, err := c.store.Take(ctx, digest(c.prefix, key, state, binding), now)
 	if err != nil {
 		return Result{}, nil, p.fail(Unavailable, "store", "store_down")
 	}
-	if !found || !a.Expires.After(c.clock()) {
+	if !found || !a.Expires.After(now) {
 		return Result{}, clear, p.fail(Denied, "callback", "state_invalid")
 	}
 	if a.Fingerprint != s.fingerprint || a.CallbackURL != p.CallbackURL {

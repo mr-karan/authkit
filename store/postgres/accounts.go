@@ -26,17 +26,16 @@ func WithReadDB(read *sql.DB) AccountOption {
 }
 
 // Accounts implements account.Store, account.SessionStore, account.LinkStore,
-// account.SessionAuthenticator, and account.SessionStarter on PostgreSQL.
+// and account.AtomicSessionStore on PostgreSQL.
 type Accounts struct {
 	db, read *sql.DB
 }
 
 var (
-	_ account.Store                = (*Accounts)(nil)
-	_ account.SessionStore         = (*Accounts)(nil)
-	_ account.LinkStore            = (*Accounts)(nil)
-	_ account.SessionAuthenticator = (*Accounts)(nil)
-	_ account.SessionStarter       = (*Accounts)(nil)
+	_ account.Store              = (*Accounts)(nil)
+	_ account.SessionStore       = (*Accounts)(nil)
+	_ account.LinkStore          = (*Accounts)(nil)
+	_ account.AtomicSessionStore = (*Accounts)(nil)
 )
 
 // NewAccounts wraps an application-owned PostgreSQL database with
@@ -165,29 +164,38 @@ func (a *Accounts) List(ctx context.Context) ([]account.StoredUser, error) {
 	return list, nil
 }
 
-func (a *Accounts) UpdateOIDC(ctx context.Context, id, email, role string, groups []string) (int64, error) {
-	g, err := nullableGroups(groups)
+func (a *Accounts) UpdateOIDC(ctx context.Context, id string, upd account.OIDCUpdate) (int64, error) {
+	g, err := nullableGroups(upd.Groups)
 	if err != nil {
 		return 0, err
+	}
+	var rev int64
+	if !upd.SetEmail {
+		err = a.db.QueryRowContext(ctx, `UPDATE authkit_users SET role=COALESCE(NULLIF($1,''),role),oidc_groups=$2
+			WHERE id=$3 AND issuer IS NOT NULL AND disabled=0 RETURNING revision`,
+			upd.Role, g, id).Scan(&rev)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, account.ErrNotFound
+		}
+		return rev, err
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if email != "" {
+	if upd.Email != "" {
 		var taken bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM authkit_users WHERE email=$1 AND id<>$2)`, email, id).Scan(&taken); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM authkit_users WHERE email=$1 AND id<>$2)`, upd.Email, id).Scan(&taken); err != nil {
 			return 0, err
 		}
 		if taken {
 			return 0, account.ErrConflict
 		}
 	}
-	var rev int64
-	err = tx.QueryRowContext(ctx, `UPDATE authkit_users SET email=$1,role=$2,oidc_groups=$3
+	err = tx.QueryRowContext(ctx, `UPDATE authkit_users SET email=$1,role=COALESCE(NULLIF($2,''),role),oidc_groups=$3
 		WHERE id=$4 AND issuer IS NOT NULL AND disabled=0 RETURNING revision`,
-		nullableString(email), role, g, id).Scan(&rev)
+		nullableString(upd.Email), upd.Role, g, id).Scan(&rev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, account.ErrNotFound
 	}
@@ -327,6 +335,11 @@ func (a *Accounts) DeleteUserSessions(ctx context.Context, userID string) error 
 }
 
 func (a *Accounts) PurgeSessions(ctx context.Context, now time.Time) error {
+	_, err := a.db.ExecContext(ctx, `DELETE FROM authkit_sessions WHERE expires<=$1`, now.Unix())
+	return err
+}
+
+func (a *Accounts) PurgeStaleSessions(ctx context.Context, now time.Time) error {
 	_, err := a.db.ExecContext(ctx, `DELETE FROM authkit_sessions WHERE expires<=$1
 		OR NOT EXISTS (SELECT 1 FROM authkit_users u WHERE u.id=authkit_sessions.user_id
 		AND u.revision=authkit_sessions.revision)`, now.Unix())

@@ -113,6 +113,8 @@ func (id Identity) TokenStrings(name string) ([]string, bool) {
 
 // Claim unmarshals a selected ID token or UserInfo claim into T.
 // Missing, null, or malformed values return the zero value and false.
+// Unlike ClaimString and ClaimStrings, any non-null JSON value that decodes
+// into T (including empty strings or slices) returns true.
 func Claim[T any](id Identity, name string) (T, bool) {
 	var zero T
 	if id.Source(name) == Missing || isJSONNull(id.Claims[name]) {
@@ -127,7 +129,8 @@ func Claim[T any](id Identity, name string) (T, bool) {
 
 // TokenClaim unmarshals a selected signed ID token claim into T.
 // UserInfo-sourced, missing, null, or malformed values return the zero value
-// and false.
+// and false. Unlike TokenString and TokenStrings, any non-null JSON value
+// that decodes into T (including empty strings or slices) returns true.
 func TokenClaim[T any](id Identity, name string) (T, bool) {
 	var zero T
 	if id.Source(name) != IDToken {

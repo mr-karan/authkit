@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -38,10 +39,16 @@ var (
 	ErrUnavailable = errors.New("account: unavailable")
 )
 
-// RateLimits configures the built-in form throttles. Zero fields use defaults:
-// 1 minute window, 20 form submissions per client, 10 password sign-in
-// attempts per normalized username, and 10 reset requests per client.
+// RateLimits configures form throttling. Zero fields use defaults:
+// ratelimit.NewMemory, RemoteAddr with IPv6 grouped by /64, 1 minute window,
+// 20 form submissions per client, 10 password sign-in attempts per normalized
+// username, and 10 reset requests per client.
 type RateLimits struct {
+	// Limiter backs form throttling. Nil uses ratelimit.NewMemory.
+	Limiter ratelimit.Limiter
+	// ClientKey derives the rate-limit client identifier from a request.
+	// Nil or an empty return value falls back to RemoteAddr with IPv6 grouped by /64.
+	ClientKey        func(*http.Request) string
 	Window           time.Duration
 	FormPerClient    int
 	LoginPerUsername int
@@ -51,16 +58,17 @@ type RateLimits struct {
 // Config describes a single app. Use a trusted HTTPS origin without a path.
 // Development permits HTTP on 127.0.0.1, localhost or [::1] only.
 type Config struct {
+	// Storage.
 	// Store persists accounts. Required. Built-in implementations live in
-	// store/sqlite, store/postgres, and store/memory.
+	// store/sqlite, store/postgres, and store/memory. When Mailer is non-nil,
+	// Store must also implement LinkStore.
 	Store Store
 	// Sessions optionally separates browser session storage from Store.
-	// When nil, Store must also implement SessionStore.
+	// When nil, Store must also implement SessionStore. Passing the same
+	// backend as Store keeps AtomicSessionStore fast paths enabled.
 	Sessions SessionStore
-	// Links optionally separates one-time invite and reset token storage from
-	// Store. Required only when Mailer is non-nil. When nil, Store must also
-	// implement LinkStore.
-	Links       LinkStore
+
+	// Identity & routing.
 	Origin      string
 	CookieName  string
 	Development bool
@@ -69,43 +77,6 @@ type Config struct {
 	// links. Default "/auth". Must be a clean absolute path without a trailing
 	// slash and must not be "/".
 	BasePath string
-	// Passwords enables password sign-in for local accounts, the login and
-	// change forms, and sessions of local accounts. Administrators set
-	// passwords with CreateLocal and SetPassword.
-	Passwords bool
-	// Hasher hashes and verifies local passwords. When nil and Passwords is
-	// true, New constructs a default Argon2id hasher via NewArgon2id.
-	Hasher PasswordHasher
-	// MinPasswordLength sets the minimum rune length for new passwords.
-	// Default 15. Values below 8 or above 1024 are rejected.
-	MinPasswordLength int
-	// Mailer adds email invitations and password recovery. It requires
-	// Passwords and a LinkStore. Leave nil when there is no mail relay.
-	Mailer Mailer
-	// FormatMail optionally formats invitation, reset, and password-changed
-	// emails. Nil uses built-in plain-text templates.
-	FormatMail func(MailData) Message
-	// InviteTTL sets how long invitation links stay valid. Default 7 days.
-	InviteTTL time.Duration
-	// ResetTTL sets how long password reset links stay valid. Default 30 minutes.
-	ResetTTL time.Duration
-	// ResetCooldown sets the minimum interval between reset emails per account.
-	// Default 5 minutes.
-	ResetCooldown time.Duration
-	// RejectPassword optionally checks a local breached-password blocklist.
-	// Never log the supplied password or send it to a remote service.
-	RejectPassword func(string) bool
-	// RateLimiter backs form throttling. Nil uses ratelimit.NewMemory.
-	RateLimiter ratelimit.Limiter
-	// ClientKey derives the rate-limit client identifier from a request.
-	// Nil uses RemoteAddr with IPv6 grouped by /64.
-	ClientKey func(*http.Request) string
-	// Limits configures the form throttle thresholds and window.
-	Limits RateLimits
-	// SessionLifetime is how long a browser session lasts after sign-in,
-	// without sliding renewal. Zero means eight hours. Other values must lie
-	// between one minute and 30 days.
-	SessionLifetime time.Duration
 	// ReturnPrefix bounds where password sign-in may return the browser,
 	// as checked by login.ReturnPath. The login form posts the target in
 	// its next field. Default "/".
@@ -116,6 +87,44 @@ type Config struct {
 	// AfterLogout is the local path a browser is sent to after signing out.
 	// Default "/".
 	AfterLogout string
+	// SessionLifetime is how long a browser session lasts after sign-in,
+	// without sliding renewal. Zero means eight hours. Other values must lie
+	// between one minute and 30 days.
+	SessionLifetime time.Duration
+
+	// Passwords & mail.
+	// Passwords enables password sign-in for local accounts, the login and
+	// change forms, and sessions of local accounts. Administrators set
+	// passwords with CreateLocal and SetPassword.
+	Passwords bool
+	// Hasher hashes and verifies local passwords. When nil, New constructs a
+	// default Argon2id hasher via NewArgon2id.
+	Hasher PasswordHasher
+	// MinPasswordLength sets the minimum rune length for new passwords.
+	// Default 15. Values below 8 or above 1024 are rejected.
+	MinPasswordLength int
+	// RejectPassword optionally checks a local breached-password blocklist.
+	// Never log the supplied password or send it to a remote service.
+	RejectPassword func(string) bool
+	// Mailer adds email invitations and password recovery. It requires
+	// Passwords and a Store implementing LinkStore. Leave nil when there is no
+	// mail relay.
+	Mailer Mailer
+	// FormatMail optionally formats invitation, reset, and password-changed
+	// emails. Nil uses built-in plain-text templates. The recipient address
+	// is always overwritten with MailData.To.
+	FormatMail func(MailData) Message
+	// InviteTTL sets how long invitation links stay valid. Default 7 days.
+	InviteTTL time.Duration
+	// ResetTTL sets how long password reset links stay valid. Default 30 minutes.
+	ResetTTL time.Duration
+	// ResetCooldown sets the minimum interval between reset emails per account.
+	// Default 5 minutes.
+	ResetCooldown time.Duration
+
+	// Limits & hooks.
+	// Limits configures the form throttle backend, client key, thresholds, and window.
+	Limits RateLimits
 	// Render writes the account pages, form results and the refusals of
 	// Require and RequireLogin, so the application can use its own
 	// templates and send a signed-out browser to its login page. Nil uses
@@ -142,8 +151,8 @@ type Service struct {
 	store             Store
 	sessions          SessionStore
 	links             LinkStore
-	authFast          SessionAuthenticator
-	startFast         SessionStarter
+	atomic            AtomicSessionStore
+	cop               *http.CrossOriginProtection
 	origin, cookie    string
 	basePath          string
 	secure            bool
@@ -207,37 +216,108 @@ func mapStoreError(err error) error {
 	}
 }
 
-// New starts an independent service. Use the same configuration on every replica.
-func New(cfg Config) (*Service, error) {
-	u, err := url.Parse(cfg.Origin)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != cfg.Origin ||
+func parseOrigin(raw string, dev bool) (bool, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != raw ||
 		u.Host != strings.ToLower(u.Host) || strings.HasSuffix(u.Host, ":") ||
 		(u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") ||
-		(u.Scheme != "https" && !(cfg.Development && u.Scheme == "http" && slices.Contains(loopback, u.Hostname()))) ||
-		cfg.Store == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
-		return nil, errors.New("account: invalid origin, store, cookie name or roles")
+		(u.Scheme != "https" && !(dev && u.Scheme == "http" && slices.Contains(loopback, u.Hostname()))) {
+		return false, errors.New("account: invalid origin")
+	}
+	return u.Scheme == "https", nil
+}
+
+func parseRoles(in map[string][]string) (map[string]map[string]bool, error) {
+	if len(in) == 0 {
+		return nil, errors.New("account: roles must not be empty")
+	}
+	out := make(map[string]map[string]bool, len(in))
+	for role, grants := range in {
+		if !label.MatchString(role) {
+			return nil, errors.New("account: invalid role")
+		}
+		out[role] = make(map[string]bool, len(grants))
+		for _, action := range grants {
+			if strings.TrimSpace(action) == "" {
+				return nil, errors.New("account: empty permission")
+			}
+			out[role][action] = true
+		}
+	}
+	return out, nil
+}
+
+func sameStore(a Store, b SessionStore) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.Type() == vb.Type() && va.Type().Comparable() && va.Interface() == vb.Interface()
+}
+
+func resolveStores(cfg Config) (SessionStore, AtomicSessionStore, LinkStore, error) {
+	if cfg.Store == nil {
+		return nil, nil, nil, errors.New("account: nil store")
 	}
 	sessions := cfg.Sessions
-	var authFast SessionAuthenticator
-	var startFast SessionStarter
+	var atomic AtomicSessionStore
 	if sessions == nil {
 		var ok bool
 		sessions, ok = cfg.Store.(SessionStore)
 		if !ok {
-			return nil, errors.New("account: Store does not implement SessionStore; set Config.Sessions")
+			return nil, nil, nil, errors.New("account: Store does not implement SessionStore; set Config.Sessions")
 		}
-		authFast, _ = cfg.Store.(SessionAuthenticator)
-		startFast, _ = cfg.Store.(SessionStarter)
+		atomic, _ = cfg.Store.(AtomicSessionStore)
+	} else if sameStore(cfg.Store, sessions) {
+		atomic, _ = cfg.Store.(AtomicSessionStore)
 	}
-	links := cfg.Links
-	if links == nil {
-		links, _ = cfg.Store.(LinkStore)
-	}
+	links, _ := cfg.Store.(LinkStore)
 	if cfg.Mailer != nil && !cfg.Passwords {
-		return nil, errors.New("account: Mailer requires Passwords")
+		return nil, nil, nil, errors.New("account: Mailer requires Passwords")
 	}
 	if cfg.Mailer != nil && links == nil {
-		return nil, errors.New("account: Mailer requires a LinkStore")
+		return nil, nil, nil, errors.New("account: Mailer requires Store to implement LinkStore")
+	}
+	return sessions, atomic, links, nil
+}
+
+func resolveLimits(in RateLimits, now func() time.Time) (RateLimits, error) {
+	out := RateLimits{
+		Limiter:          in.Limiter,
+		ClientKey:        in.ClientKey,
+		Window:           cmp.Or(in.Window, time.Minute),
+		FormPerClient:    cmp.Or(in.FormPerClient, 20),
+		LoginPerUsername: cmp.Or(in.LoginPerUsername, 10),
+		ForgotPerClient:  cmp.Or(in.ForgotPerClient, 10),
+	}
+	if out.Window <= 0 || out.FormPerClient < 1 || out.LoginPerUsername < 1 || out.ForgotPerClient < 1 {
+		return RateLimits{}, errors.New("account: invalid rate limits")
+	}
+	if out.Limiter == nil {
+		out.Limiter = ratelimit.NewMemory(ratelimit.MemoryConfig{Now: now})
+	}
+	if out.ClientKey == nil {
+		out.ClientKey = defaultClientKey
+	}
+	return out, nil
+}
+
+// New starts an independent service. Use the same configuration on every replica.
+func New(cfg Config) (*Service, error) {
+	secure, err := parseOrigin(cfg.Origin, cfg.Development)
+	if err != nil {
+		return nil, err
+	}
+	if !label.MatchString(cfg.CookieName) {
+		return nil, errors.New("account: invalid cookie name")
+	}
+	roles, err := parseRoles(cfg.Roles)
+	if err != nil {
+		return nil, err
+	}
+	sessions, atomic, links, err := resolveStores(cfg)
+	if err != nil {
+		return nil, err
 	}
 	basePath := cmp.Or(cfg.BasePath, "/auth")
 	if basePath == "/" || strings.HasSuffix(basePath, "/") || strings.Contains(basePath, "?") ||
@@ -272,22 +352,9 @@ func New(cfg Config) (*Service, error) {
 	if newID == nil {
 		newID = rand.Text
 	}
-	lim := cfg.RateLimiter
-	if lim == nil {
-		lim = ratelimit.NewMemory(ratelimit.MemoryConfig{Now: now})
-	}
-	clientKey := cfg.ClientKey
-	if clientKey == nil {
-		clientKey = defaultClientKey
-	}
-	limits := RateLimits{
-		Window:           cmp.Or(cfg.Limits.Window, time.Minute),
-		FormPerClient:    cmp.Or(cfg.Limits.FormPerClient, 20),
-		LoginPerUsername: cmp.Or(cfg.Limits.LoginPerUsername, 10),
-		ForgotPerClient:  cmp.Or(cfg.Limits.ForgotPerClient, 10),
-	}
-	if limits.Window <= 0 || limits.FormPerClient < 1 || limits.LoginPerUsername < 1 || limits.ForgotPerClient < 1 {
-		return nil, errors.New("account: invalid rate limits")
+	limits, err := resolveLimits(cfg.Limits, now)
+	if err != nil {
+		return nil, err
 	}
 	formatMail := cfg.FormatMail
 	if formatMail == nil {
@@ -297,16 +364,21 @@ func New(cfg Config) (*Service, error) {
 	if render == nil {
 		render = DefaultRender
 	}
+	cookie := "__Host-" + cfg.CookieName
+	if !secure {
+		cookie = "dev-" + cfg.CookieName
+	}
 	s := &Service{
 		store:             cfg.Store,
 		sessions:          sessions,
 		links:             links,
-		authFast:          authFast,
-		startFast:         startFast,
+		atomic:            atomic,
+		cop:               http.NewCrossOriginProtection(),
 		origin:            cfg.Origin,
+		cookie:            cookie,
 		basePath:          basePath,
-		secure:            u.Scheme == "https",
-		roles:             make(map[string]map[string]bool),
+		secure:            secure,
+		roles:             roles,
 		passwords:         cfg.Passwords,
 		hasher:            cfg.Hasher,
 		minPasswordLength: minLen,
@@ -326,25 +398,9 @@ func New(cfg Config) (*Service, error) {
 		now:               now,
 		newID:             newID,
 		lifetime:          lifetime,
-		limiter:           lim,
-		clientKey:         clientKey,
+		limiter:           limits.Limiter,
+		clientKey:         limits.ClientKey,
 		limits:            limits,
-	}
-	s.cookie = "__Host-" + cfg.CookieName
-	if !s.secure {
-		s.cookie = "dev-" + cfg.CookieName
-	}
-	for role, grants := range cfg.Roles {
-		if !label.MatchString(role) {
-			return nil, errors.New("account: invalid role")
-		}
-		s.roles[role] = make(map[string]bool)
-		for _, action := range grants {
-			if strings.TrimSpace(action) == "" {
-				return nil, errors.New("account: empty permission")
-			}
-			s.roles[role][action] = true
-		}
 	}
 	if s.hasher == nil {
 		s.hasher, err = NewArgon2id(Argon2idConfig{})
@@ -366,6 +422,9 @@ func New(cfg Config) (*Service, error) {
 	}
 	return s, nil
 }
+
+// MinPasswordLength returns the configured minimum rune length for new passwords.
+func (s *Service) MinPasswordLength() int { return s.minPasswordLength }
 
 // Close stops the worker. Pending messages can be lost on shutdown.
 func (s *Service) Close() {
@@ -458,11 +517,18 @@ func (s *Service) RevokeAll(ctx context.Context, id string) error {
 	return nil
 }
 
-// Purge removes expired or invalidated sessions and clears expired link digests.
-// It never removes users, including unclaimed invitations.
+// Purge removes expired sessions (and stale-revision sessions when using a
+// combined AtomicSessionStore) and clears expired link digests. It never
+// removes users, including unclaimed invitations.
 func (s *Service) Purge(ctx context.Context) error {
 	now := s.now()
-	if err := s.sessions.PurgeSessions(ctx, now); err != nil {
+	var err error
+	if s.atomic != nil {
+		err = s.atomic.PurgeStaleSessions(ctx, now)
+	} else {
+		err = s.sessions.PurgeSessions(ctx, now)
+	}
+	if err != nil {
 		return ErrUnavailable
 	}
 	if s.links != nil {

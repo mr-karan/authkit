@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime"
 	"net"
 	"net/mail"
@@ -41,8 +42,12 @@ type SMTPConfig struct {
 	Now func() time.Time
 }
 
-func (SMTPConfig) String() string   { return "[private SMTP config]" }
-func (SMTPConfig) GoString() string { return "[private SMTP config]" }
+func (SMTPConfig) String() string       { return "[private SMTP config]" }
+func (SMTPConfig) GoString() string     { return "[private SMTP config]" }
+func (SMTPConfig) LogValue() slog.Value { return slog.StringValue("[private SMTP config]") }
+func (SMTPConfig) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("accountmail: private SMTP config")
+}
 
 // SMTP connects to a fixed relay. Construct it with NewSMTP.
 type SMTP struct {
@@ -53,8 +58,10 @@ type SMTP struct {
 	now                              func() time.Time
 }
 
-func (*SMTP) String() string   { return "[private SMTP relay]" }
-func (*SMTP) GoString() string { return "[private SMTP relay]" }
+func (*SMTP) String() string               { return "[private SMTP relay]" }
+func (*SMTP) GoString() string             { return "[private SMTP relay]" }
+func (*SMTP) LogValue() slog.Value         { return slog.StringValue("[private SMTP relay]") }
+func (*SMTP) MarshalJSON() ([]byte, error) { return nil, errors.New("accountmail: private SMTP relay") }
 
 func mailbox(s string) bool {
 	a, err := mail.ParseAddress(s)

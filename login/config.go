@@ -1,9 +1,11 @@
 package login
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -50,6 +52,8 @@ type Auth struct {
 func (Auth) String() string { return "[redacted]" }
 
 func (Auth) GoString() string { return "[redacted]" }
+
+func (Auth) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // PublicClient explicitly selects a client without a secret.
 func PublicClient() Auth { return Auth{mode: "none"} }
@@ -180,12 +184,9 @@ func (p *provider) validate(dev bool) string {
 	if !cleanPath(p.ReturnPrefix) {
 		return "ReturnPrefix"
 	}
-	fallback := p.Fallback
-	p.Fallback = ""
-	if fallback == "" || p.destination(fallback) != fallback {
+	if p.Fallback == "" || ReturnPath(p.ReturnPrefix, "", p.Fallback) != p.Fallback {
 		return "Fallback"
 	}
-	p.Fallback = fallback
 	if p.UserInfo > WhenEmailOrVerificationMissing {
 		return "UserInfo"
 	}
@@ -243,17 +244,13 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 	if cfg.Timeout < 0 {
 		return nil, invalid("", "Timeout")
 	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = 10 * time.Second
-	}
-	if cfg.AttemptLifetime == 0 {
-		cfg.AttemptLifetime = defaultLifetime
-	} else if cfg.AttemptLifetime < 30*time.Second || cfg.AttemptLifetime > time.Hour {
+	cfg.Timeout = cmp.Or(cfg.Timeout, 10*time.Second)
+	cfg.AttemptLifetime = cmp.Or(cfg.AttemptLifetime, defaultLifetime)
+	if cfg.AttemptLifetime < 30*time.Second || cfg.AttemptLifetime > time.Hour {
 		return nil, invalid("", "AttemptLifetime")
 	}
-	if cfg.MaxPending == 0 {
-		cfg.MaxPending = defaultMaxPending
-	} else if cfg.MaxPending < 1 || cfg.MaxPending > 32 {
+	cfg.MaxPending = cmp.Or(cfg.MaxPending, defaultMaxPending)
+	if cfg.MaxPending < 1 || cfg.MaxPending > 32 {
 		return nil, invalid("", "MaxPending")
 	}
 	clock := cfg.Now

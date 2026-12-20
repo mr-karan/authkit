@@ -91,7 +91,7 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, p Page, err err
 // state-changing handlers that rely on Authenticate in it, and keep GET
 // handlers free of side effects.
 func (s *Service) Protect(next http.Handler) http.Handler {
-	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.cop.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		// A no-referrer policy can send Origin: null on form POSTs.
 		w.Header().Set("Referrer-Policy", "same-origin")
@@ -158,7 +158,12 @@ func (s *Service) Handler(kind PageKind) http.Handler {
 	if !ok {
 		panic("account: page kind not enabled")
 	}
-	return s.Protect(s.formHandler(kind, title))
+	h := s.formHandler(kind, title)
+	if kind == PageChange {
+		// formHandler already wraps PageChange in RequireLogin, which calls Protect.
+		return h
+	}
+	return s.Protect(h)
 }
 
 // Routes serves the account pages and actions under Config.BasePath
@@ -237,7 +242,7 @@ func (s *Service) post(w http.ResponseWriter, r *http.Request, kind PageKind, ti
 	}
 	allowed, retry, err := s.allow(r, string(kind), s.limits.FormPerClient)
 	if err == nil && allowed && kind == PageLogin {
-		allowed, retry, err = s.charge(r.Context(), "name:"+digest(normalize(username)), s.limits.LoginPerUsername)
+		allowed, retry, err = s.charge(r.Context(), "name:"+digest(s.origin+"\x00"+normalize(username)), s.limits.LoginPerUsername)
 	}
 	if err != nil {
 		if kind == PageLogin {

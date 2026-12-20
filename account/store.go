@@ -24,6 +24,17 @@ type StoredUser struct {
 	Groups       []string
 }
 
+// OIDCUpdate describes fields to apply to an enabled OIDC account.
+// SetEmail replaces the stored email (empty clears it). Role, when non-empty,
+// replaces the stored role; an empty Role keeps the current stored role.
+// Groups always replaces the stored group snapshot (nil or empty clears it).
+type OIDCUpdate struct {
+	SetEmail bool
+	Email    string
+	Role     string
+	Groups   []string
+}
+
 // Store persists accounts. All methods must be safe for concurrent use.
 // Return ErrNotFound for missing rows and ErrConflict for uniqueness clashes.
 // Any other error is mapped to ErrUnavailable by Service.
@@ -34,10 +45,9 @@ type Store interface {
 	GetByOIDC(ctx context.Context, issuer, subject string) (StoredUser, error)
 	List(ctx context.Context) ([]StoredUser, error)
 
-	// UpdateOIDC updates email, role, and groups only when the account exists,
-	// is an OIDC account, and is enabled, returning the current revision
-	// (or ErrNotFound / ErrConflict).
-	UpdateOIDC(ctx context.Context, id, email, role string, groups []string) (revision int64, err error)
+	// UpdateOIDC applies upd only when the account exists, is an OIDC account,
+	// and is enabled, returning the current revision (or ErrNotFound / ErrConflict).
+	UpdateOIDC(ctx context.Context, id string, upd OIDCUpdate) (revision int64, err error)
 
 	// SetRole updates the role of a claimed account (password or OIDC),
 	// returning its username (or ErrNotFound).
@@ -71,28 +81,33 @@ type Session struct {
 }
 
 // SessionStore persists browser sessions. Optional on Config when Store also
-// implements SessionStore.
+// implements SessionStore. SQL SessionStore implementations require pairing
+// with their own Store because authkit_sessions references authkit_users.
 type SessionStore interface {
 	CreateSession(ctx context.Context, s Session) error
 	GetSession(ctx context.Context, digest string, now time.Time) (Session, error)
 	DeleteSession(ctx context.Context, digest string) (userID string, err error)
 	DeleteUserSessions(ctx context.Context, userID string) error
+	// PurgeSessions removes only expired sessions (expires <= now).
+	// Standalone session stores do not inspect account revisions.
 	PurgeSessions(ctx context.Context, now time.Time) error
 }
 
-// SessionAuthenticator is an optional fast path implemented by stores that
-// back both accounts and sessions, resolving a live session and its enabled,
-// matching-revision account in one read.
-type SessionAuthenticator interface {
+// AtomicSessionStore is an optional fast path implemented by stores that
+// back both accounts and sessions in the same storage engine (such as
+// store/sqlite, store/postgres, and store/memory). Service uses it when
+// Config.Sessions is nil or references the same backend as Config.Store.
+type AtomicSessionStore interface {
+	// AuthenticateSession resolves a live session and its enabled,
+	// matching-revision account in one read.
 	AuthenticateSession(ctx context.Context, digest string, now time.Time) (StoredUser, error)
-}
-
-// SessionStarter is an optional fast path implemented by stores that back both
-// accounts and sessions. It atomically verifies the account is enabled with
-// Revision == s.Revision, inserts s, deletes replaceDigest if non-empty, and
-// returns the account.
-type SessionStarter interface {
+	// StartSession atomically verifies the account is enabled with
+	// Revision == s.Revision, inserts s, deletes replaceDigest if non-empty,
+	// and returns the account.
 	StartSession(ctx context.Context, s Session, replaceDigest string) (StoredUser, error)
+	// PurgeStaleSessions removes expired sessions and sessions whose account
+	// no longer exists or has a different revision.
+	PurgeStaleSessions(ctx context.Context, now time.Time) error
 }
 
 // LinkKind identifies a one-time emailed account link.
@@ -104,8 +119,9 @@ const (
 )
 
 // LinkStore persists single-use invitation and password reset links.
-// Required only when Config.Mailer is non-nil; optional when Config.Store
-// also implements LinkStore.
+// It is an optional capability interface implemented by Config.Store and is
+// required only when Config.Mailer is non-nil, because link mutations must be
+// atomic with account password, revision, and disabled state.
 type LinkStore interface {
 	// UpsertInvite creates a pending local account with digest, or rotates the
 	// invite link when email matches an enabled pending local account with the

@@ -137,8 +137,8 @@ func TestModularConfigOptions(t *testing.T) {
 			seq++
 			return fmt.Sprintf("usr_%d", seq)
 		},
-		ClientKey: func(r *http.Request) string { return r.Header.Get("X-Test-Client") },
 		Limits: account.RateLimits{
+			ClientKey:        func(r *http.Request) string { return r.Header.Get("X-Test-Client") },
 			Window:           30 * time.Second,
 			FormPerClient:    2,
 			LoginPerUsername: 2,
@@ -231,12 +231,12 @@ func TestModularConfigOptions(t *testing.T) {
 
 	// Rate limiter errors fail closed with 503.
 	broken, err := account.New(account.Config{
-		Store:       st,
-		Origin:      origin,
-		CookieName:  "mod",
-		Passwords:   true,
-		RateLimiter: failLimiter{},
-		Roles:       map[string][]string{"member": {"view"}},
+		Store:      st,
+		Origin:     origin,
+		CookieName: "mod",
+		Passwords:  true,
+		Limits:     account.RateLimits{Limiter: failLimiter{}},
+		Roles:      map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
 	rec := httptest.NewRecorder()

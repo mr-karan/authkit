@@ -195,3 +195,92 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 		t.Fatalf("admitted user: %+v", u)
 	}
 }
+
+func TestUnknownRoleKeepsPreviousSession(t *testing.T) {
+	const origin = "https://app.example"
+	ctx := t.Context()
+	st, err := sqlite.NewAccounts(migratedAccountDB(t))
+	check(t, err)
+	s, err := account.New(account.Config{
+		Store: st, Origin: origin, CookieName: "test", Passwords: true,
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	alicePW, bobPW := rand.Text(), rand.Text()
+	_, err = s.CreateLocal(ctx, "alice", "alice@example.org", "member", alicePW)
+	check(t, err)
+	bobID, err := s.CreateLocal(ctx, "bob", "bob@example.org", "member", bobPW)
+	check(t, err)
+	_, err = st.SetRole(ctx, bobID, "retired")
+	check(t, err)
+
+	login := func(user, pw string, ck *http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", origin+"/auth/login", strings.NewReader(url.Values{"username": {user}, "password": {pw}}.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		if ck != nil {
+			r.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		s.Routes().ServeHTTP(w, r)
+		return w
+	}
+	w := login("alice", alicePW, nil)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("alice login got %d", w.Code)
+	}
+	ck := w.Result().Cookies()[0]
+	if rec := login("bob", bobPW, ck); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown role login got %d, want 401", rec.Code)
+	}
+	req := httptest.NewRequest("GET", origin+"/", nil)
+	req.AddCookie(ck)
+	u, err := s.Authenticate(req)
+	if err != nil || u.Username != "alice" {
+		t.Fatalf("previous valid session lost: user=%+v err=%v", u, err)
+	}
+}
+
+func TestDeleteForeignKeyKeepsSessions(t *testing.T) {
+	const origin = "https://app.example"
+	ctx := t.Context()
+	db := migratedAccountDB(t)
+	_, err := db.Exec(`PRAGMA foreign_keys = ON;
+		CREATE TABLE app_items (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES authkit_users(id));`)
+	check(t, err)
+	st, err := sqlite.NewAccounts(db)
+	check(t, err)
+	s, err := account.New(account.Config{
+		Store: st, Origin: origin, CookieName: "test", Passwords: true,
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	pw := rand.Text()
+	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", pw)
+	check(t, err)
+	_, err = db.Exec(`INSERT INTO app_items (id, owner_id) VALUES (1, ?)`, id)
+	check(t, err)
+
+	r := httptest.NewRequest("POST", origin+"/auth/login", strings.NewReader(url.Values{"username": {"alice"}, "password": {pw}}.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", origin)
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("login got %d", w.Code)
+	}
+	ck := w.Result().Cookies()[0]
+
+	if err := s.Delete(ctx, id); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("Delete with referencing FK got %v, want ErrUnavailable", err)
+	}
+	req := httptest.NewRequest("GET", origin+"/", nil)
+	req.AddCookie(ck)
+	if _, err := s.Authenticate(req); err != nil {
+		t.Fatalf("failed Delete destroyed active sessions: %v", err)
+	}
+}

@@ -276,7 +276,7 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 			}
 
 			s2 := account.Session{Digest: "d2", UserID: "u1", Revision: 2, Expires: now.Add(time.Hour)}
-			u, err := atomic.StartSession(ctx, s2, "d-live")
+			u, err := atomic.StartSession(ctx, s2, "d-live", nil)
 			check(t, err)
 			if u.Username != "alice" {
 				t.Fatalf("StartSession user: %+v", u)
@@ -284,7 +284,7 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 			if _, err := ss.GetSession(ctx, "d-live", now); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("replaced session survived: %v", err)
 			}
-			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d3", UserID: "u1", Revision: 99, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
+			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d3", UserID: "u1", Revision: 99, Expires: now.Add(time.Hour)}, "", nil); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("StartSession stale revision: %v", err)
 			}
 			au, err := atomic.AuthenticateSession(ctx, "d2", now)
@@ -302,7 +302,7 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 			if _, err := atomic.AuthenticateSession(ctx, "d2", now); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("disabled AuthenticateSession: %v", err)
 			}
-			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d4", UserID: "u1", Revision: 3, Expires: now.Add(time.Hour)}, ""); !errors.Is(err, account.ErrNotFound) {
+			if _, err := atomic.StartSession(ctx, account.Session{Digest: "d4", UserID: "u1", Revision: 3, Expires: now.Add(time.Hour)}, "", nil); !errors.Is(err, account.ErrNotFound) {
 				t.Fatalf("disabled StartSession: %v", err)
 			}
 			_, err = st.SetDisabled(ctx, "u1", false)

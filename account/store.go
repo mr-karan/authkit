@@ -97,14 +97,18 @@ type SessionStore interface {
 // back both accounts and sessions in the same storage engine (such as
 // store/sqlite, store/postgres, and store/memory). Service uses it when
 // Config.Sessions is nil or references the same backend as Config.Store.
+// On an AtomicSessionStore, Store.Delete must atomically remove both the
+// account and its sessions in one transaction or lock.
 type AtomicSessionStore interface {
 	// AuthenticateSession resolves a live session and its enabled,
 	// matching-revision account in one read.
 	AuthenticateSession(ctx context.Context, digest string, now time.Time) (StoredUser, error)
 	// StartSession atomically verifies the account is enabled with
-	// Revision == s.Revision, inserts s, deletes replaceDigest if non-empty,
-	// and returns the account.
-	StartSession(ctx context.Context, s Session, replaceDigest string) (StoredUser, error)
+	// Revision == s.Revision and (when allowRole is non-nil) allowRole(u.Role)
+	// before inserting s and deleting replaceDigest if non-empty. It returns
+	// ErrNotFound for missing, disabled, or stale-revision accounts, and
+	// ErrDenied when allowRole rejects the role (leaving replaceDigest intact).
+	StartSession(ctx context.Context, s Session, replaceDigest string, allowRole func(string) bool) (StoredUser, error)
 	// PurgeStaleSessions removes expired sessions and sessions whose account
 	// no longer exists or has a different revision.
 	PurgeStaleSessions(ctx context.Context, now time.Time) error

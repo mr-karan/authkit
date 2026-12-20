@@ -365,6 +365,41 @@ func TestFormatMailPanicReportsUnavailable(t *testing.T) {
 	var _ slog.LogValuer = account.MailData{}
 }
 
+func TestUnknownRoleKeepsPreviousSession(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewAccounts()
+	s, err := account.New(account.Config{
+		Store: st, Origin: origin, CookieName: "keep", Passwords: true,
+		Roles: map[string][]string{"member": {"view"}},
+	})
+	check(t, err)
+	t.Cleanup(s.Close)
+
+	alicePW, bobPW := rand.Text(), rand.Text()
+	_, err = s.CreateLocal(ctx, "alice", "alice@example.org", "member", alicePW)
+	check(t, err)
+	bobID, err := s.CreateLocal(ctx, "bob", "bob@example.org", "member", bobPW)
+	check(t, err)
+	// Bypass Service.SetRole to simulate a stored role removed from Config.Roles.
+	_, err = st.SetRole(ctx, bobID, "retired")
+	check(t, err)
+
+	ck := signIn(t, s.Routes(), "alice", alicePW, http.StatusSeeOther)
+	r := httptest.NewRequest("POST", origin+"/auth/login", strings.NewReader(url.Values{"username": {"bob"}, "password": {bobPW}}.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", origin)
+	r.AddCookie(ck)
+	w := httptest.NewRecorder()
+	s.Routes().ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown role login got %d, want 401", w.Code)
+	}
+	u, err := s.Authenticate(get(ck))
+	if err != nil || u.Username != "alice" {
+		t.Fatalf("previous valid session lost: user=%+v err=%v", u, err)
+	}
+}
+
 func TestInvalidModularConfig(t *testing.T) {
 	st := memory.NewAccounts()
 	roles := map[string][]string{"member": {}}

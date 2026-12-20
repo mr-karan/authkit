@@ -273,10 +273,13 @@ func (r *roleRaceStore) AuthenticateSession(ctx context.Context, digest string, 
 	return u, nil
 }
 
-func (r *roleRaceStore) StartSession(ctx context.Context, s Session, replaceDigest string) (StoredUser, error) {
+func (r *roleRaceStore) StartSession(ctx context.Context, s Session, replaceDigest string, allowRole func(string) bool) (StoredUser, error) {
 	u, err := r.GetByID(ctx, s.UserID)
 	if err != nil || u.Disabled || u.Revision != s.Revision {
 		return StoredUser{}, ErrNotFound
+	}
+	if allowRole != nil && !allowRole(u.Role) {
+		return StoredUser{}, ErrDenied
 	}
 	if err := r.CreateSession(ctx, s); err != nil {
 		return StoredUser{}, err

@@ -138,8 +138,8 @@ func (a *Accounts) PurgeStaleSessions(ctx context.Context, now time.Time) error 
 func (a *Accounts) AuthenticateSession(ctx context.Context, digest string, now time.Time) (account.StoredUser, error) {
 	return a.core.AuthenticateSession(ctx, digest, now)
 }
-func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string) (account.StoredUser, error) {
-	return a.core.StartSession(ctx, s, replaceDigest)
+func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string, allowRole func(string) bool) (account.StoredUser, error) {
+	return a.core.StartSession(ctx, s, replaceDigest, allowRole)
 }
 func (a *Accounts) UpsertInvite(ctx context.Context, user account.StoredUser, digest string, expires time.Time) (string, error) {
 	return a.core.UpsertInvite(ctx, user, digest, expires)

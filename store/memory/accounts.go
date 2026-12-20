@@ -373,7 +373,7 @@ func (a *Accounts) AuthenticateSession(ctx context.Context, digest string, now t
 	return cloneUser(mu.user), nil
 }
 
-func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string) (account.StoredUser, error) {
+func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string, allowRole func(string) bool) (account.StoredUser, error) {
 	if err := ctx.Err(); err != nil {
 		return account.StoredUser{}, err
 	}
@@ -382,6 +382,9 @@ func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceD
 	mu, ok := a.users[s.UserID]
 	if !ok || mu.user.Disabled || mu.user.Revision != s.Revision {
 		return account.StoredUser{}, account.ErrNotFound
+	}
+	if allowRole != nil && !allowRole(mu.user.Role) {
+		return account.StoredUser{}, account.ErrDenied
 	}
 	if _, exists := a.sessions[s.Digest]; exists {
 		return account.StoredUser{}, account.ErrConflict

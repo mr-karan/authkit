@@ -335,7 +335,7 @@ func (a *Accounts) AuthenticateSession(ctx context.Context, digest string, now t
 	return u, err
 }
 
-func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string) (account.StoredUser, error) {
+func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceDigest string, allowRole func(string) bool) (account.StoredUser, error) {
 	var u account.StoredUser
 	err := a.dialect.WithWriteTx(ctx, a.db, func(q Querier) error {
 		var uid string
@@ -352,6 +352,9 @@ func (a *Accounts) StartSession(ctx context.Context, s account.Session, replaceD
 		u, err = scanUser(q.QueryRowContext(ctx, `SELECT `+userCols+` FROM authkit_users WHERE id=$1`, uid))
 		if err != nil {
 			return err
+		}
+		if allowRole != nil && !allowRole(u.Role) {
+			return account.ErrDenied
 		}
 		if replaceDigest != "" && replaceDigest != s.Digest {
 			if _, err := q.ExecContext(ctx, `DELETE FROM authkit_sessions WHERE digest=$1`, replaceDigest); err != nil {

@@ -109,18 +109,18 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 
 func (s *Service) persistSession(ctx context.Context, sess Session, replaceDigest string, e *Event) (StoredUser, error) {
 	if s.atomic != nil {
-		u, err := s.atomic.StartSession(ctx, sess, replaceDigest)
-		if errors.Is(err, ErrNotFound) {
+		u, err := s.atomic.StartSession(ctx, sess, replaceDigest, func(role string) bool {
+			return s.roles[role] != nil
+		})
+		switch {
+		case errors.Is(err, ErrNotFound):
 			e.Reason = ReasonChanged
 			return StoredUser{}, ErrDenied
-		}
-		if err != nil {
-			return StoredUser{}, ErrUnavailable
-		}
-		if s.roles[u.Role] == nil {
-			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
+		case errors.Is(err, ErrDenied):
 			e.Reason = ReasonUnknownRole
 			return StoredUser{}, ErrDenied
+		case err != nil:
+			return StoredUser{}, ErrUnavailable
 		}
 		return u, nil
 	}

@@ -49,13 +49,15 @@ func (s *Service) List(ctx context.Context) ([]Record, error) {
 // Records in the application that hold the ID keep a dangling reference.
 // Prefer Disable to keep the username reserved.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	if err := s.sessions.DeleteUserSessions(ctx, id); err != nil {
-		return ErrUnavailable
-	}
 	username, err := s.store.Delete(ctx, id)
 	if err != nil {
 		return mapStoreError(err)
 	}
 	s.emit(ctx, Event{Kind: EventDeleted, UserID: id, Username: username})
+	if s.atomic == nil {
+		if err := s.sessions.DeleteUserSessions(ctx, id); err != nil {
+			return ErrUnavailable
+		}
+	}
 	return nil
 }

@@ -129,11 +129,17 @@ func (s *Service) RequestReset(email string) {
 	}
 }
 
-func (s *Service) buildMail(d MailData) Message {
-	m := s.formatMail(d)
+func (s *Service) buildMailSafe(d MailData) (m Message, err error) {
+	defer func() {
+		if recover() != nil {
+			m = Message{}
+			err = ErrUnavailable
+		}
+	}()
+	m = s.formatMail(d)
 	// Never allow a custom formatter to redirect links or notices to another mailbox.
 	m.To = d.To
-	return m
+	return m, nil
 }
 
 func (s *Service) runJob(ctx context.Context, j job) (err error) {
@@ -145,11 +151,15 @@ func (s *Service) runJob(ctx context.Context, j job) (err error) {
 	work, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if j.changed {
-		return s.send(work, s.buildMail(MailData{
+		m, err := s.buildMailSafe(MailData{
 			Kind:   MailPasswordChanged,
 			To:     j.address,
 			Origin: s.origin,
-		}))
+		})
+		if err != nil {
+			return err
+		}
+		return s.send(work, m)
 	}
 	return s.issueReset(work, j.address)
 }
@@ -194,15 +204,14 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 	if err != nil {
 		return ErrUnavailable
 	}
-	msg := s.buildMail(MailData{
+	if err := s.deliverLink(ctx, raw, MailData{
 		Kind:     MailInvite,
 		To:       email,
 		Username: username,
 		Origin:   s.origin,
 		Link:     s.origin + s.basePath + "/invite#" + raw,
 		TTL:      s.inviteTTL,
-	})
-	if err := s.deliverLink(ctx, raw, msg); err != nil {
+	}); err != nil {
 		return err
 	}
 	s.emit(ctx, Event{Kind: EventInvited, Reason: ReasonInvite, UserID: id, Username: username, Role: role})
@@ -222,26 +231,35 @@ func (s *Service) issueReset(ctx context.Context, email string) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	return s.deliverLink(ctx, raw, s.buildMail(MailData{
+	return s.deliverLink(ctx, raw, MailData{
 		Kind:     MailReset,
 		To:       email,
 		Username: username,
 		Origin:   s.origin,
 		Link:     s.origin + s.basePath + "/reset#" + raw,
 		TTL:      s.resetTTL,
-	}))
+	})
 }
 
-func (s *Service) send(ctx context.Context, m Message) error {
-	if err := s.mailer.Send(ctx, m); err != nil {
+func (s *Service) send(ctx context.Context, m Message) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = ErrUnavailable
+		}
+	}()
+	if sendErr := s.mailer.Send(ctx, m); sendErr != nil {
 		return ErrDelivery
 	}
 	return nil
 }
 
-func (s *Service) deliverLink(ctx context.Context, raw string, m Message) error {
-	if err := s.send(ctx, m); err != nil {
-		// A timeout might happen after delivery. Only invalidate this exact link.
+func (s *Service) deliverLink(ctx context.Context, raw string, d MailData) error {
+	m, err := s.buildMailSafe(d)
+	if err == nil {
+		err = s.send(ctx, m)
+	}
+	if err != nil {
+		// A timeout or panic might happen before or after delivery. Only invalidate this exact link.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		if dbErr := s.links.ClearLink(cleanup, digest(raw)); dbErr != nil {

@@ -3,6 +3,7 @@ package account_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,8 +107,27 @@ func TestArgon2idRollingUpgradeAndConcurrency(t *testing.T) {
 	if _, err := low.Verify(ctx, "super-long-secret-password", "$argon2id$v=19$m=8,t=1,p=4$AAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); !errors.Is(err, account.ErrUnavailable) {
 		t.Fatalf("expected invalid memory < 8*p refusal, got %v", err)
 	}
+	// Reject oversized derived key (64 KiB) and oversized salt (> 64 bytes) and oversized string.
+	bigKey := base64.RawStdEncoding.EncodeToString(make([]byte, 64*1024))
+	if _, err := low.Verify(ctx, "super-long-secret-password", "$argon2id$v=19$m=16384,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$"+bigKey); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("expected 64 KiB derived key refusal, got %v", err)
+	}
+	bigSalt := base64.RawStdEncoding.EncodeToString(make([]byte, 65))
+	if _, err := low.Verify(ctx, "super-long-secret-password", "$argon2id$v=19$m=16384,t=1,p=1$"+bigSalt+"$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("expected >64-byte salt refusal, got %v", err)
+	}
+	key65 := base64.RawStdEncoding.EncodeToString(make([]byte, 65))
+	if _, err := low.Verify(ctx, "super-long-secret-password", "$argon2id$v=19$m=16384,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$"+key65); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("expected >64-byte key refusal, got %v", err)
+	}
 	if _, err := account.NewArgon2id(account.Argon2idConfig{Memory: 32 * 1024, MaxMemory: 16 * 1024}); err == nil {
 		t.Fatal("accepted MaxMemory < Memory")
+	}
+	if _, err := account.NewArgon2id(account.Argon2idConfig{Memory: 16 * 1024, SaltLength: 1025}); err == nil {
+		t.Fatal("accepted SaltLength > 1024")
+	}
+	if _, err := account.NewArgon2id(account.Argon2idConfig{Memory: 16 * 1024, KeyLength: 1025}); err == nil {
+		t.Fatal("accepted KeyLength > 1024")
 	}
 	if _, err := account.NewArgon2id(account.Argon2idConfig{Memory: 16 * 1024, Iterations: 3, MaxIterations: 2}); err == nil {
 		t.Fatal("accepted MaxIterations < Iterations")
@@ -333,33 +353,80 @@ func TestMailerRequiresLinkStoreOnStore(t *testing.T) {
 	}
 }
 
-func TestFormatMailPanicReportsUnavailable(t *testing.T) {
-	st := memory.NewAccounts()
-	box := make(inbox, 2)
-	errs := make(chan error, 2)
-	s, err := account.New(account.Config{
-		Store:      st,
-		Origin:     origin,
-		CookieName: "panicmail",
-		Passwords:  true,
-		Mailer:     box,
-		FormatMail: func(account.MailData) account.Message { panic("boom") },
-		OnError:    func(e error) { errs <- e },
-		Roles:      map[string][]string{"member": {}},
-	})
-	check(t, err)
-	t.Cleanup(s.Close)
+type panicMailer struct{ link chan string }
 
-	_, err = s.CreateLocal(t.Context(), "alice", "alice@example.org", "member", "long-enough-password")
-	check(t, err)
-	s.RequestReset("alice@example.org")
-	select {
-	case got := <-errs:
-		if !errors.Is(got, account.ErrUnavailable) {
-			t.Fatalf("worker panic reported %v, want ErrUnavailable", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for panic report")
+func (p panicMailer) Send(_ context.Context, m account.Message) error {
+	if _, tok, ok := strings.Cut(m.Body, "#"); ok {
+		p.link <- tok
+	}
+	panic("mailer boom")
+}
+
+func TestMailPanicReportsUnavailableAndClearsLink(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		format    func(account.MailData) account.Message
+		panicSend bool
+	}{
+		{name: "FormatMail", format: func(d account.MailData) account.Message { panic("format boom") }},
+		{name: "MailerSend", panicSend: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := memory.NewAccounts()
+			errs := make(chan error, 2)
+			links := make(chan string, 2)
+			var mailer account.Mailer = make(inbox, 2)
+			if tc.panicSend {
+				mailer = panicMailer{link: links}
+			}
+			var captured string
+			format := tc.format
+			if format == nil {
+				format = func(d account.MailData) account.Message {
+					_, captured, _ = strings.Cut(d.Link, "#")
+					return account.Message{To: d.To, Subject: "reset", Body: d.Link}
+				}
+			} else {
+				orig := format
+				format = func(d account.MailData) account.Message {
+					_, captured, _ = strings.Cut(d.Link, "#")
+					return orig(d)
+				}
+			}
+			s, err := account.New(account.Config{
+				Store:      st,
+				Origin:     origin,
+				CookieName: "panicmail",
+				Passwords:  true,
+				Mailer:     mailer,
+				FormatMail: format,
+				OnError:    func(e error) { errs <- e },
+				Roles:      map[string][]string{"member": {}},
+			})
+			check(t, err)
+			t.Cleanup(s.Close)
+
+			_, err = s.CreateLocal(t.Context(), "alice", "alice@example.org", "member", "long-enough-password")
+			check(t, err)
+			s.RequestReset("alice@example.org")
+			select {
+			case got := <-errs:
+				if !errors.Is(got, account.ErrUnavailable) {
+					t.Fatalf("worker panic reported %v, want ErrUnavailable", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for panic report")
+			}
+			if tc.panicSend {
+				captured = <-links
+			}
+			if len(captured) != 43 {
+				t.Fatalf("expected captured token, got len=%d", len(captured))
+			}
+			if err := s.ResetPassword(t.Context(), captured, "another-long-password-123"); !errors.Is(err, account.ErrDenied) {
+				t.Fatalf("reset link survived panic: %v", err)
+			}
+		})
 	}
 	var _ slog.LogValuer = account.Message{}
 	var _ slog.LogValuer = account.MailData{}

@@ -365,4 +365,15 @@ func TestSameStoreKeepsAtomicFastPath(t *testing.T) {
 	if s.atomic == nil {
 		t.Fatal("passing identical Store and Sessions disabled AtomicSessionStore")
 	}
+
+	// Comparable wrapper struct carrying an interface holding a slice must not panic.
+	type wrapStore struct {
+		*stubStore
+		meta any
+	}
+	w1 := wrapStore{stubStore: newStub(), meta: []int{1}}
+	w2 := wrapStore{stubStore: newStub(), meta: []int{1}}
+	if sameStore(w1, w2) {
+		t.Fatal("expected distinct non-comparable wrappers not to match")
+	}
 }

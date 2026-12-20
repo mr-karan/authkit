@@ -141,7 +141,10 @@ type Config struct {
 	// Now returns the current time. Nil defaults to time.Now.
 	Now func() time.Time
 	// NewID generates IDs for newly created accounts. Nil defaults to
-	// crypto/rand.Text.
+	// crypto/rand.Text. Custom generators must return globally unique IDs that
+	// are never reused across deletions, database recreations, or restarts;
+	// reusing an ID at revision 1 with split Sessions can allow an old cookie
+	// to authenticate a different account.
 	NewID func() string
 }
 
@@ -252,7 +255,7 @@ func sameStore(a Store, b SessionStore) bool {
 		return false
 	}
 	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	return va.Type() == vb.Type() && va.Type().Comparable() && va.Interface() == vb.Interface()
+	return va.Type() == vb.Type() && va.Comparable() && vb.Comparable() && va.Equal(vb)
 }
 
 func resolveStores(cfg Config) (SessionStore, AtomicSessionStore, LinkStore, error) {

@@ -44,6 +44,9 @@ type Argon2id struct {
 	maxMemory      uint32
 	maxIterations  uint32
 	maxParallelism uint8
+	maxSaltLength  uint32
+	maxKeyLength   uint32
+	maxEncodedLen  int
 	slots          chan struct{}
 }
 
@@ -69,15 +72,22 @@ func NewArgon2id(cfg Argon2idConfig) (*Argon2id, error) {
 	if maxConc == 0 {
 		maxConc = 2
 	}
-	if maxConc < 0 || p.Memory < uint32(8)*uint32(p.Parallelism) || p.SaltLength < 8 || p.KeyLength < 16 ||
+	if maxConc < 0 || p.Memory < uint32(8)*uint32(p.Parallelism) ||
+		p.SaltLength < 8 || p.SaltLength > 1024 ||
+		p.KeyLength < 16 || p.KeyLength > 1024 ||
 		maxMem < p.Memory || maxIter < p.Iterations || maxPar < p.Parallelism {
 		return nil, errors.New("account: invalid Argon2id configuration")
 	}
+	maxSalt := max(p.SaltLength, uint32(64))
+	maxKey := max(p.KeyLength, uint32(64))
 	return &Argon2id{
 		params:         p,
 		maxMemory:      maxMem,
 		maxIterations:  maxIter,
 		maxParallelism: maxPar,
+		maxSaltLength:  maxSalt,
+		maxKeyLength:   maxKey,
+		maxEncodedLen:  128 + 2*int(maxSalt+maxKey),
 		slots:          make(chan struct{}, maxConc),
 	}, nil
 }
@@ -108,20 +118,25 @@ func (a *Argon2id) Hash(ctx context.Context, password string) (string, error) {
 	return h, nil
 }
 
-// Verify checks password against an encoded Argon2id hash whose work factors
-// stay within the configured bounds.
+// Verify checks password against an encoded Argon2id hash whose size and work
+// factors stay within the configured bounds. Salt and derived key lengths are
+// capped at max(SaltLength, 64) and max(KeyLength, 64) bytes.
 func (a *Argon2id) Verify(ctx context.Context, password, encodedHash string) (bool, error) {
 	release, err := a.acquire(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer release()
+	if len(encodedHash) == 0 || len(encodedHash) > a.maxEncodedLen {
+		return false, ErrUnavailable
+	}
 	p, salt, key, err := argon2id.DecodeHash(encodedHash)
 	if err != nil || p.Memory == 0 || p.Memory > a.maxMemory ||
 		p.Iterations == 0 || p.Iterations > a.maxIterations ||
 		p.Parallelism == 0 || p.Parallelism > a.maxParallelism ||
 		p.Memory < uint32(8)*uint32(p.Parallelism) ||
-		len(salt) < 8 || len(key) < 16 {
+		len(salt) < 8 || uint32(len(salt)) > a.maxSaltLength ||
+		len(key) < 16 || uint32(len(key)) > a.maxKeyLength {
 		return false, ErrUnavailable
 	}
 	ok, err := argon2id.ComparePasswordAndHash(password, encodedHash)

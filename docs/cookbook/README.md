@@ -89,7 +89,7 @@ Mount [accountcli](../../accountcli) as a subcommand of your program, opened wit
 if len(os.Args) > 1 && os.Args[1] == "user" {
     err := accountcli.Run(ctx, accounts, os.Args[2:], os.Stdin, os.Stdout)
     if errors.Is(err, accountcli.ErrUsage) {
-        fmt.Fprintln(os.Stderr, err)
+        fmt.Fprintf(os.Stderr, "%s\n\n%s", err, accountcli.Usage)
         os.Exit(2)
     }
     if err != nil {
@@ -107,7 +107,7 @@ reports user add --role admin --email owner@example.org \
 reports user list
 ```
 
-`passwd`, `role`, `disable`, `enable`, `revoke` and `delete` take a username. `passwd` ends every session of the account. Errors returned by `accountcli.Run` are `*accountcli.Error` values carrying a single-line `Reason` (no embedded command list or duplicate wrapped suffix), `Usage` flag (matching `errors.Is(err, accountcli.ErrUsage)`), and optional wrapped `Err`. With a mailer, you can instead invite the first administrator from the same command:
+`passwd`, `role`, `disable`, `enable`, `revoke` and `delete` take a username. `passwd` ends every session of the account. Command and validation failures returned by `accountcli.Run` are `*accountcli.Error` values carrying a single-line `Reason` (no embedded command list or duplicate wrapped suffix), `Usage` flag (matching `errors.Is(err, accountcli.ErrUsage)`), and optional wrapped `Err`; stdout write errors are returned as-is. Print `accountcli.Usage` alongside usage errors if you want the command list shown. With a mailer, you can instead invite the first administrator from the same command:
 
 ```go
 if err := accounts.Invite(ctx, "owner", ownerEmail, "admin"); err != nil {
@@ -150,7 +150,7 @@ mux.HandleFunc("GET /auth/callback", callback)
 
 `WithStartLimit(10, 50)` is one token bucket shared by every visitor in this process. It caps the load that sign-in starts put on the attempt store and the provider, not abuse: one client can spend the whole budget and lock everyone else out of SSO for a moment. Pair it with a per-IP limit at your proxy or edge.
 
-The more specific paths take precedence over `/auth/` on `http.ServeMux`. Define `failed` to handle [protocol failures](../integration.md#handle-failures), your own admission errors, `account.ErrDenied` (match `*account.RefusedError` with `errors.As` to inspect the same `Reason` emitted on `EventLoginFailed`), `account.ErrConflict` and `account.ErrUnavailable`. Apps validating config or deriving admission fields can reuse `account.NormalizeEmail`, `account.NormalizeUsername` (`account.MaxUsernameLength`), `account.ValidGroup` (`account.MaxGroups`, `account.MaxGroupLength`), and `account.ParseOrigin` so rules match `account` exactly.
+The more specific paths take precedence over `/auth/` on `http.ServeMux`. Define `failed` to handle [protocol failures](../integration.md#handle-failures), your own admission errors, `account.ErrDenied` (match `*account.RefusedError` with `errors.As` for server-side handling of the `Reason` emitted on `EventLoginFailed`; its `Error()` stays generic, and `SignInPassword` collapses denied sign-ins to `ReasonCredentials`), `account.ErrConflict` and `account.ErrUnavailable`. Apps validating config or deriving admission fields can reuse `account.NormalizeEmail`, `account.NormalizeUsername` (`account.MaxUsernameLength`), `account.ValidGroup` (`account.MaxGroups`, `account.MaxGroupLength`), and `account.ParseOrigin` so rules match `account` exactly.
 
 - **The key is the exact issuer and subject.** Email equality never links an OIDC identity to another account.
 - **The first sign-in creates the account** when `Create` is true, with `Username` and `Role`. Without `Create`, only accounts created earlier with `ProvisionOIDC` or `accountcli add --oidc-subject` are admitted.

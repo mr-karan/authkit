@@ -271,3 +271,16 @@ func TestUnknownUsernameNotPrinted(t *testing.T) {
 		t.Fatalf("found account not named: %v", err)
 	}
 }
+
+func TestNilError(t *testing.T) {
+	var err *accountcli.Error
+	if err.Error() != "" {
+		t.Fatalf("nil Error() = %q, want empty", err.Error())
+	}
+	if err.Unwrap() != nil {
+		t.Fatalf("nil Unwrap() = %v, want nil", err.Unwrap())
+	}
+	if errors.Is(err, accountcli.ErrUsage) {
+		t.Fatal("nil Error matched ErrUsage")
+	}
+}

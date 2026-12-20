@@ -7,6 +7,7 @@
 //
 //	err := accountcli.Run(ctx, accounts, os.Args[2:], os.Stdin, os.Stdout)
 //	if errors.Is(err, accountcli.ErrUsage) {
+//	    fmt.Fprintf(os.Stderr, "%s\n\n%s", err, accountcli.Usage)
 //	    os.Exit(2)
 //	}
 package accountcli
@@ -26,7 +27,8 @@ import (
 )
 
 // ErrUsage reports a malformed command. Run matches it via errors.Is on any
-// returned *Error with Usage set to true.
+// returned *Error with Usage set to true. Because Error.Error omits the
+// command list, callers that want to show usage text should print Usage too.
 var ErrUsage = errors.New("accountcli: invalid command")
 
 // Error describes a failed Run invocation. Reason is a single user-facing line
@@ -38,9 +40,21 @@ type Error struct {
 	Err    error
 }
 
-func (e *Error) Error() string        { return e.Reason }
-func (e *Error) Unwrap() error        { return e.Err }
-func (e *Error) Is(target error) bool { return e.Usage && target == ErrUsage }
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Reason
+}
+
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *Error) Is(target error) bool { return e != nil && e.Usage && target == ErrUsage }
 
 // Usage describes the commands Run accepts.
 const Usage = `Commands:
@@ -64,8 +78,11 @@ must not be a terminal. A password file holds one line.
 
 // Run executes one command against svc. args excludes the program and
 // subcommand names, for example []string{"add", "--role", "admin", ...}.
-// Results go to stdout. The help command prints Usage. Pass the same svc
-// configuration as the server so roles and password policy match.
+// Results go to stdout. The help command prints Usage. Command and validation
+// failures return *Error (usage errors match errors.Is(err, ErrUsage) and
+// omit Usage, so print Usage if desired); stdout write errors are returned
+// as-is. Pass the same svc configuration as the server so roles and password
+// policy match.
 func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
 		return usage("missing command")

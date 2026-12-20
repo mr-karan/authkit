@@ -1,4 +1,4 @@
--- Step 1 (v0.2.0) for SQLite 3.35+ and PostgreSQL: the initial account tables.
+-- Initial schema for SQLite 3.35+ and PostgreSQL. Apply once per application.
 CREATE TABLE authkit_users (
     id TEXT PRIMARY KEY NOT NULL,
     username TEXT NOT NULL UNIQUE,

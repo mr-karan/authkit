@@ -27,18 +27,26 @@ import (
 	"github.com/mr-karan/authkit/login"
 )
 
-//go:embed migrations/*.sql
+//go:embed migrations
 var migrations embed.FS
 
-// Migrations lists the schema steps for SQLite 3.35+ and PostgreSQL in order.
-// Apply each step once, in its own transaction, through the application's
-// migration runner, and record how many steps ran. A new release only appends
-// steps, so an upgrade applies the steps past that count. New never executes
-// or checks them. The same SQL ships as account/migrations/*.sql for review.
-var Migrations = func() []string {
-	names, err := fs.Glob(migrations, "migrations/*.sql")
-	if err != nil {
-		panic(err)
+// SQLiteMigrations and PostgresMigrations list the schema steps for SQLite
+// 3.35+ and PostgreSQL, in order. Apply each step once, in its own
+// transaction, through the application's migration runner, and record how
+// many steps ran. A release only appends steps and never edits a released
+// one, so an upgrade applies the steps past that count. New never executes or
+// checks them. The SQL ships in account/migrations for review. Each step's
+// header says how to apply it. SQLite step 2 needs foreign keys turned off
+// first; see the operations guide.
+var (
+	SQLiteMigrations   = load("sqlite")
+	PostgresMigrations = load("postgres")
+)
+
+func load(engine string) []string {
+	names, err := fs.Glob(migrations, "migrations/"+engine+"/*.sql")
+	if err != nil || len(names) == 0 {
+		panic("account: missing migrations")
 	}
 	steps := make([]string, len(names))
 	for i, name := range names {
@@ -49,7 +57,7 @@ var Migrations = func() []string {
 		steps[i] = string(b)
 	}
 	return steps
-}()
+}
 
 var (
 	// ErrDenied covers invalid credentials, ineligible users and invalid links.

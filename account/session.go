@@ -183,10 +183,13 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 	return u, nil
 }
 
-// RequireLogin protects a browser route and makes Current available.
+// RequireLogin protects a browser route and makes Current available. A
+// request without a valid session gets an error page from Config.Render
+// with status 401, or 503 when storage fails.
 func (s *Service) RequireLogin(next http.Handler) http.Handler { return s.require("", next) }
 
-// Require also checks an exact permission against the current role.
+// Require also checks an exact permission against the current role. A
+// signed-in user without it gets an error page with status 403.
 func (s *Service) Require(action string, next http.Handler) http.Handler {
 	if action == "" {
 		panic("account: empty required action")
@@ -197,12 +200,18 @@ func (s *Service) Require(action string, next http.Handler) http.Handler {
 func (s *Service) require(action string, next http.Handler) http.Handler {
 	return s.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := s.Authenticate(r)
-		if err != nil {
-			failure(w, err)
-			return
-		}
-		if action != "" && !u.Can(action) {
-			http.Error(w, "Forbidden", 403)
+		if err != nil || (action != "" && !u.Can(action)) {
+			p := Page{Kind: "error", Title: "Sign in"}
+			switch p.Status, p.Message = refusal(err); {
+			case err == nil:
+				p.Title, p.Status, p.Message = "Forbidden", http.StatusForbidden, "Forbidden"
+			case p.Status == http.StatusUnauthorized:
+				p.Message = "Sign in to continue"
+			}
+			if r.Method == "GET" || r.Method == "HEAD" {
+				p.Next = login.ReturnPath(s.prefix, s.fallback, r.URL.RequestURI())
+			}
+			s.page(w, r, p)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))

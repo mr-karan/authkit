@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io/fs"
+	"net/http"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -91,6 +92,21 @@ type Config struct {
 	// without sliding renewal. Zero means eight hours. Other values must lie
 	// between one minute and 30 days.
 	SessionLifetime time.Duration
+	// ReturnPrefix bounds where password sign-in may return the browser,
+	// as checked by login.ReturnPath. The login form posts the target in
+	// its next field. Default "/".
+	ReturnPrefix string
+	// Fallback is where password sign-in goes when next is missing or
+	// refused. It must lie inside ReturnPrefix. Default ReturnPrefix.
+	Fallback string
+	// AfterLogout is the local path a browser is sent to after signing out.
+	// Default "/".
+	AfterLogout string
+	// Render writes the account pages, form results and the refusals of
+	// Require and RequireLogin, so the application can use its own
+	// templates and send a signed-out browser to its login page. Nil uses
+	// minimal built-in forms and plain-text errors. See Page.
+	Render func(http.ResponseWriter, *http.Request, Page)
 	// OnEvent receives sign-in outcomes and account changes after they
 	// commit. It runs synchronously on the request path, so it must return
 	// quickly and be safe for concurrent use. See Event.
@@ -112,6 +128,11 @@ type Service struct {
 	reject         func(string) bool
 	report         func(error)
 	onEvent        func(context.Context, Event)
+	render         func(http.ResponseWriter, *http.Request, Page)
+	custom         bool
+	prefix         string
+	fallback       string
+	afterLogout    string
 	now            func() time.Time
 	lifetime       time.Duration
 	dummy          string
@@ -145,6 +166,12 @@ func New(cfg Config) (*Service, error) {
 		cfg.DB == nil || !label.MatchString(cfg.CookieName) || len(cfg.Roles) == 0 {
 		return nil, errors.New("account: invalid origin, database, cookie name or roles")
 	}
+	prefix := cmp.Or(cfg.ReturnPrefix, "/")
+	fallback, after := cmp.Or(cfg.Fallback, prefix), cmp.Or(cfg.AfterLogout, "/")
+	if login.ReturnPath("/", "", prefix) != prefix || strings.Contains(prefix, "?") ||
+		login.ReturnPath(prefix, "", fallback) != fallback || login.ReturnPath("/", "", after) != after {
+		return nil, errors.New("account: invalid ReturnPrefix, Fallback or AfterLogout")
+	}
 	if cfg.Mailer != nil && !cfg.Passwords {
 		return nil, errors.New("account: Mailer requires Passwords")
 	}
@@ -153,7 +180,8 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("account: session lifetime must be between one minute and 30 days")
 	}
 	s := &Service{db: cfg.DB, read: cmp.Or(cfg.ReadDB, cfg.DB), origin: cfg.Origin, secure: u.Scheme == "https", roles: make(map[string]map[string]bool),
-		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, onEvent: cfg.OnEvent, now: time.Now, lifetime: lifetime, slots: make(chan struct{}, 2)}
+		passwords: cfg.Passwords, mailer: cfg.Mailer, reject: cfg.RejectPassword, report: cfg.OnError, onEvent: cfg.OnEvent, now: time.Now, lifetime: lifetime, render: cfg.Render, custom: cfg.Render != nil,
+		prefix: prefix, fallback: fallback, afterLogout: after, slots: make(chan struct{}, 2)}
 	s.cookie = "__Host-" + cfg.CookieName
 	if !s.secure {
 		s.cookie = "dev-" + cfg.CookieName
@@ -169,6 +197,9 @@ func New(cfg Config) (*Service, error) {
 			}
 			s.roles[role][action] = true
 		}
+	}
+	if s.render == nil {
+		s.render = builtin
 	}
 	if s.passwords {
 		s.dummy, err = argon2id.CreateHash(rand.Text(), &params)

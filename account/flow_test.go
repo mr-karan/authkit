@@ -259,7 +259,10 @@ func TestOIDCAndRoles(t *testing.T) {
 	store, _ := attempt.NewMemory(4)
 	c, err := login.New(t.Context(), i.Config(), store)
 	check(t, err)
-	start, finish, err := loginhttp.New(c).Handlers("test", s.SignInOIDC, func(w http.ResponseWriter, r *http.Request, e error) { failure(w, e) })
+	start, finish, err := loginhttp.New(c).Handlers("test", s.SignInOIDC, func(w http.ResponseWriter, r *http.Request, e error) {
+		status, text := refusal(e)
+		http.Error(w, text, status)
+	})
 	check(t, err)
 	loginAs := func(sub string, status int) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()

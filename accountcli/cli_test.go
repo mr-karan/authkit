@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -170,5 +171,37 @@ func TestUsage(t *testing.T) {
 	if err := accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org",
 		"--password-stdin", "alice"}, tty, &out); err == nil {
 		t.Fatal("read a password from a character device")
+	}
+}
+
+func TestPasswordSources(t *testing.T) {
+	s := service(t)
+	add := func(stdin io.Reader, source ...string) error {
+		args := append([]string{"add", "--role", "member", "--email", "a@example.org"}, source...)
+		return accountcli.Run(t.Context(), s, append(args, "alice"), stdin, io.Discard)
+	}
+
+	// A mistyped --password-file may be the password itself.
+	secret := rand.Text()
+	err := add(strings.NewReader(""), "--password-file", secret)
+	var path *os.PathError
+	if err == nil || strings.Contains(err.Error(), secret) || errors.As(err, &path) {
+		t.Fatalf("missing password file: %v", err)
+	}
+
+	empty := filepath.Join(t.TempDir(), "empty")
+	check(t, os.WriteFile(empty, nil, 0o600))
+	devNull, err := os.Open(os.DevNull)
+	check(t, err)
+	defer devNull.Close()
+	for name, err := range map[string]error{
+		"empty stdin":  add(strings.NewReader(""), "--password-stdin"),
+		"blank line":   add(strings.NewReader("\n"), "--password-stdin"),
+		"empty file":   add(nil, "--password-file", empty),
+		"/dev/null in": add(devNull, "--password-stdin"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "empty password") {
+			t.Fatalf("%s: %v", name, err)
+		}
 	}
 }

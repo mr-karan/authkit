@@ -50,6 +50,7 @@ func TestConfiguration(t *testing.T) {
 		func(p *provider) { p.Auth = ClientSecretBasic("") },
 		func(p *provider) { p.SigningAlgorithms = []string{"HS256"} },
 		func(p *provider) { p.Fallback = "//other.example" },
+		func(p *provider) { p.UserInfo = UserInfoBestEffort + 1 },
 		func(p *provider) { p.UserInfoClaims = []string{""} },
 		func(p *provider) { p.UserInfoClaims = []string{"bad name"} },
 		func(p *provider) { p.UserInfoClaims = []string{"email"} },

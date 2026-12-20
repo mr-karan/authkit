@@ -1007,3 +1007,223 @@ func TestConfigClockAndLimits(t *testing.T) {
 	_, _, err = c.Finish(t.Context(), "test", cb)
 	failure(t, err, login.Denied, "")
 }
+
+func TestUserInfoBestEffort(t *testing.T) {
+	cases := []struct {
+		name           string
+		idClaims       map[string]any
+		userInfoClaims []string
+		uiStatus       int
+		uiBody         map[string]any
+		uiRaw          string
+		wantCalls      int
+		wantKind       login.Kind
+		wantReason     string
+		wantEmail      string
+		wantEmailSrc   login.Source
+		wantVerified   bool
+		wantFlagNil    bool
+		wantFlagSrc    login.Source
+		wantGroups     []string
+	}{
+		{
+			name:         "missing email filled verified",
+			idClaims:     map[string]any{"sub": "u1"},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": true},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantVerified: true,
+			wantFlagSrc:  login.UserInfo,
+		},
+		{
+			name:         "missing email filled unverified",
+			idClaims:     map[string]any{"sub": "u1"},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org"},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "missing email filled false",
+			idClaims:     map[string]any{"sub": "u1"},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": false},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantFlagSrc:  login.UserInfo,
+		},
+		{
+			name:           "missing email absent in userinfo still reads groups",
+			idClaims:       map[string]any{"sub": "u1"},
+			userInfoClaims: []string{"groups"},
+			uiBody:         map[string]any{"sub": "u1", "groups": []string{"ops"}},
+			wantCalls:      1,
+			wantEmailSrc:   login.Missing,
+			wantFlagNil:    true,
+			wantGroups:     []string{"ops"},
+		},
+		{
+			name:         "blank email in both stays empty",
+			idClaims:     map[string]any{"sub": "u1", "email": ""},
+			uiBody:       map[string]any{"sub": "u1", "email": "   ", "email_verified": true},
+			wantCalls:    1,
+			wantEmailSrc: login.Missing,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "null email in userinfo stays empty",
+			idClaims:     map[string]any{"sub": "u1"},
+			uiBody:       map[string]any{"sub": "u1", "email": nil},
+			wantCalls:    1,
+			wantEmailSrc: login.Missing,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "token email verified by userinfo",
+			idClaims:     map[string]any{"sub": "u1", "email": "u1@example.org"},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": true},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantVerified: true,
+			wantFlagSrc:  login.UserInfo,
+		},
+		{
+			name:         "token email kept unverified when userinfo omits flag",
+			idClaims:     map[string]any{"sub": "u1", "email": "u1@example.org"},
+			uiBody:       map[string]any{"sub": "u1", "email": "u1@example.org"},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.UserInfo,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "token email kept unverified when userinfo omits email",
+			idClaims:     map[string]any{"sub": "u1", "email": "u1@example.org"},
+			uiBody:       map[string]any{"sub": "u1", "email_verified": true},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.IDToken,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "token email kept unverified on mismatch",
+			idClaims:     map[string]any{"sub": "u1", "email": "u1@example.org"},
+			uiBody:       map[string]any{"sub": "u1", "email": "other@example.org", "email_verified": true},
+			wantCalls:    1,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.IDToken,
+			wantFlagNil:  true,
+		},
+		{
+			name:         "explicit false skips userinfo",
+			idClaims:     map[string]any{"sub": "u1", "email": "u1@example.org", "email_verified": false},
+			wantCalls:    0,
+			wantEmail:    "u1@example.org",
+			wantEmailSrc: login.IDToken,
+			wantFlagSrc:  login.IDToken,
+		},
+		{
+			name:       "subject mismatch still denied",
+			idClaims:   map[string]any{"sub": "u1"},
+			uiBody:     map[string]any{"sub": "u2", "email": "u1@example.org", "email_verified": true},
+			wantCalls:  1,
+			wantKind:   login.Denied,
+			wantReason: "subject_mismatch",
+		},
+		{
+			name:       "http 500 still unavailable",
+			idClaims:   map[string]any{"sub": "u1"},
+			uiStatus:   http.StatusInternalServerError,
+			wantCalls:  1,
+			wantKind:   login.Unavailable,
+			wantReason: "provider_unavailable",
+		},
+		{
+			name:       "malformed json still invalid_response",
+			idClaims:   map[string]any{"sub": "u1"},
+			uiRaw:      "{not-json",
+			wantCalls:  1,
+			wantKind:   login.Denied,
+			wantReason: "invalid_response",
+		},
+		{
+			name:       "wrong email type still invalid_response",
+			idClaims:   map[string]any{"sub": "u1"},
+			uiBody:     map[string]any{"sub": "u1", "email": 123},
+			wantCalls:  1,
+			wantKind:   login.Denied,
+			wantReason: "invalid_response",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i := logintest.New(t)
+			if tc.uiBody != nil {
+				i.SetUserInfo(tc.uiBody)
+			}
+			cfg := i.Config()
+			cfg.Providers[0].UserInfo = login.UserInfoBestEffort
+			cfg.Providers[0].UserInfoClaims = tc.userInfoClaims
+			base := cfg.Transport
+			var calls atomic.Int32
+			cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/userinfo" {
+					calls.Add(1)
+					if tc.uiStatus != 0 {
+						return &http.Response{
+							StatusCode: tc.uiStatus,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{}`)),
+							Request:    r,
+						}, nil
+					}
+					if tc.uiRaw != "" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.uiRaw)),
+							Request:    r,
+						}, nil
+					}
+				}
+				return base.RoundTrip(r)
+			})
+			c := newClient(t, cfg)
+			res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.idClaims))
+			if int(calls.Load()) != tc.wantCalls {
+				t.Fatalf("userinfo calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+			if tc.wantKind != "" {
+				failure(t, err, tc.wantKind, tc.wantReason)
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			id := res.Identity
+			if id.Email != tc.wantEmail || id.Source("email") != tc.wantEmailSrc {
+				t.Fatalf("email=(%q src=%v), want (%q src=%v)", id.Email, id.Source("email"), tc.wantEmail, tc.wantEmailSrc)
+			}
+			_, verified := id.VerifiedEmail()
+			if verified != tc.wantVerified {
+				t.Fatalf("VerifiedEmail()=%v, want %v", verified, tc.wantVerified)
+			}
+			if tc.wantFlagNil && id.EmailVerified != nil {
+				t.Fatalf("EmailVerified=%v, want nil", *id.EmailVerified)
+			}
+			if id.Source("email_verified") != tc.wantFlagSrc {
+				t.Fatalf("Source(email_verified)=%v, want %v", id.Source("email_verified"), tc.wantFlagSrc)
+			}
+			if tc.wantGroups != nil {
+				gotGroups, ok := id.ClaimStrings("groups")
+				if !ok || !slices.Equal(gotGroups, tc.wantGroups) {
+					t.Fatalf("groups=(%q ok=%v), want %q", gotGroups, ok, tc.wantGroups)
+				}
+			}
+		})
+	}
+}

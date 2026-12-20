@@ -20,6 +20,17 @@ const (
 	UserInfoOff UserInfoMode = iota
 	WhenEmailMissing
 	WhenEmailOrVerificationMissing
+	// UserInfoBestEffort behaves like WhenEmailOrVerificationMissing, except
+	// that a missing or mismatched email in UserInfo does not fail the login:
+	//   - If the ID token has no email and UserInfo omits it (or sends null or
+	//     blank), Identity.Email stays empty with Source("email") == Missing.
+	//   - If the ID token has an email without email_verified and UserInfo
+	//     omits or returns a different email, the ID token's email is kept
+	//     unverified (EmailVerified == nil, Source("email") == IDToken).
+	// Transport failures, timeouts, non-2xx responses, subject mismatches,
+	// malformed JSON or profile field types, and UserInfoClaims overages still
+	// fail with the same Unavailable or Denied errors as the strict modes.
+	UserInfoBestEffort
 )
 
 // Source records the origin of a selected claim.
@@ -333,7 +344,7 @@ func (p *provider) identity(ctx context.Context, s *discoveredState, sub string,
 	}
 	missing := strings.TrimSpace(id.Email) == ""
 	explicitFalse := id.EmailVerified != nil && !*id.EmailVerified
-	missingFlag := id.EmailVerified == nil && p.UserInfo == WhenEmailOrVerificationMissing
+	missingFlag := id.EmailVerified == nil && (p.UserInfo == WhenEmailOrVerificationMissing || p.UserInfo == UserInfoBestEffort)
 	needEmail := p.UserInfo != UserInfoOff && !explicitFalse && (missing || missingFlag)
 	needClaims := false
 	for _, name := range p.UserInfoClaims {
@@ -358,14 +369,26 @@ func (p *provider) identity(ctx context.Context, s *discoveredState, sub string,
 		return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
 	}
 	if needEmail {
-		old := id.Email
+		old, oldSource := id.Email, id.sources["email"]
 		// UserInfo must supply the whole email pair. Never inherit either half.
 		id.Email = ""
+		delete(id.sources, "email")
 		if !p.profile(&id, fields, UserInfo) {
 			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
 		}
 		if strings.TrimSpace(id.Email) == "" || !missing && old != id.Email {
-			return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+			if p.UserInfo != UserInfoBestEffort {
+				return Identity{}, p.fail(Denied, "userinfo", "invalid_profile")
+			}
+			id.EmailVerified = nil
+			delete(id.sources, "email_verified")
+			if missing {
+				id.Email = ""
+				delete(id.sources, "email")
+			} else {
+				id.Email = old
+				id.sources["email"] = oldSource
+			}
 		}
 	}
 	if needClaims {

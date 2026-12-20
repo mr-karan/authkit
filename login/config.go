@@ -187,7 +187,7 @@ func (p *provider) validate(dev bool) string {
 	if p.Fallback == "" || ReturnPath(p.ReturnPrefix, "", p.Fallback) != p.Fallback {
 		return "Fallback"
 	}
-	if p.UserInfo > WhenEmailOrVerificationMissing {
+	if p.UserInfo > UserInfoBestEffort {
 		return "UserInfo"
 	}
 	if len(p.SigningAlgorithms) == 0 {

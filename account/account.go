@@ -304,7 +304,11 @@ func resolveLimits(in RateLimits, now func() time.Time) (RateLimits, error) {
 		return RateLimits{}, errors.New("account: invalid rate limits")
 	}
 	if out.Limiter == nil {
-		out.Limiter = ratelimit.NewMemory(ratelimit.MemoryConfig{Now: now})
+		limiter, err := ratelimit.NewMemory(ratelimit.MemoryConfig{Now: now})
+		if err != nil {
+			return RateLimits{}, err
+		}
+		out.Limiter = limiter
 	}
 	if out.ClientKey == nil {
 		out.ClientKey = defaultClientKey

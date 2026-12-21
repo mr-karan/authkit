@@ -4,23 +4,23 @@
 
 ## Run without a provider account
 
-From the repository root, run the [browser test](main_test.go). It starts a temporary TLS issuer and follows the browser flow with a cookie jar.
+Run the [browser test](main_test.go) from the `examples` module. It starts a temporary TLS issuer and follows the browser flow with a cookie jar.
 
 ```sh
-go test -v -run TestBrowserSignIn ./examples/web
+cd examples && go test -v -run TestBrowserSignIn ./web
 ```
 
 ## Use your own provider
 
 Register an OpenID Connect client with the exact redirect URI `http://127.0.0.1:8080/callback`. Enable authorization code with S256 PKCE and request access to email. The provider must supply a verified address in the ID token or UserInfo.
 
-Replace these sample values and run from the repository root.
+Replace these sample values and run from the `examples` module.
 
 ```sh
 export OIDC_ISSUER=https://id.example.org
 export OIDC_CLIENT_ID=local-demo
 export ALLOWED_EMAIL=alice@example.org
-go run ./examples/web
+cd examples && go run ./web
 ```
 
 Open [the local app](http://127.0.0.1:8080/) using the same host as the callback. Choose **Sign in**, then **Sign out**. The demo compares the full email address exactly. A different address receives a 403.

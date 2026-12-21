@@ -1,9 +1,9 @@
 # Try login, invitations and password recovery
 
-Run from the repository root with Go 1.26 or later.
+Run from the `examples` module with Go 1.26 or later.
 
 ```sh
-go run ./examples/accounts
+cd examples && go run ./accounts
 ```
 
 The app listens at [127.0.0.1:8090](http://127.0.0.1:8090). It creates an in-memory SQLite database and prints the location of a private temporary directory. That directory is the mail inbox. Each message is a plain-text file. No SMTP account is needed.

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -111,7 +112,7 @@ func TestRelay(t *testing.T) {
 				t.Fatal("credentials in relay formatting")
 			}
 			err = relay.Send(t.Context(), account.Message{To: "person@example.org", Subject: "Account invitation", Body: "example message"})
-			if mode == "no-tls" && err != account.ErrDelivery || mode != "no-tls" && err != nil {
+			if mode == "no-tls" && (!errors.Is(err, account.ErrDelivery) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) || mode != "no-tls" && err != nil {
 				t.Fatal("unexpected delivery outcome", err)
 			}
 			select {
@@ -142,7 +143,7 @@ func TestInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Send(context.Background(), account.Message{To: "user@example.org", Subject: "Hello\r\nBcc: injected@example.org"}); err != account.ErrDelivery {
+	if err := s.Send(context.Background(), account.Message{To: "user@example.org", Subject: "Hello\r\nBcc: injected@example.org"}); !errors.Is(err, account.ErrDelivery) {
 		t.Fatal("invalid header")
 	}
 	secret := rand.Text()
@@ -156,4 +157,81 @@ func TestInvalidInput(t *testing.T) {
 	if strings.Contains(cfg.LogValue().String()+s.LogValue().String(), secret) {
 		t.Fatal("LogValue leaked SMTP password")
 	}
+}
+
+func TestSendCanceledAndTimeout(t *testing.T) {
+	msg := account.Message{To: "person@example.org", Subject: "Account invitation", Body: "example message"}
+
+	t.Run("before-dial", func(t *testing.T) {
+		relay, err := NewSMTP(SMTPConfig{Addr: "127.0.0.1:1", From: "accounts@example.org"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err = relay.Send(ctx, msg)
+		if !errors.Is(err, account.ErrDelivery) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want errors matching ErrDelivery and context.Canceled", err)
+		}
+	})
+
+	t.Run("in-flight-cancel", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		accepted := make(chan struct{})
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			close(accepted)
+			<-done
+		}()
+		relay, err := NewSMTP(SMTPConfig{Addr: ln.Addr().String(), From: "accounts@example.org", Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			<-accepted
+			cancel()
+		}()
+		err = relay.Send(ctx, msg)
+		if !errors.Is(err, account.ErrDelivery) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want errors matching ErrDelivery and context.Canceled", err)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			<-done
+		}()
+		relay, err := NewSMTP(SMTPConfig{Addr: ln.Addr().String(), From: "accounts@example.org", Timeout: 50 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = relay.Send(t.Context(), msg)
+		if !errors.Is(err, account.ErrDelivery) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want errors matching ErrDelivery and context.DeadlineExceeded", err)
+		}
+	})
 }

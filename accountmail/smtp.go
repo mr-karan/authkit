@@ -93,16 +93,27 @@ func NewSMTP(cfg SMTPConfig) (*SMTP, error) {
 	}, nil
 }
 
-// Send opens one TLS connection per message. Errors contain no relay text.
+func deliveryErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", account.ErrDelivery, err)
+	}
+	return account.ErrDelivery
+}
+
+// Send opens one TLS connection per message. Errors wrap account.ErrDelivery
+// (and ctx.Err() on cancellation or timeout) and contain no relay text.
 func (s *SMTP) Send(ctx context.Context, m account.Message) error {
 	if !mailbox(m.To) || strings.ContainsAny(m.Subject, "\r\n") {
 		return account.ErrDelivery
+	}
+	if ctx.Err() != nil {
+		return deliveryErr(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.addr)
 	if err != nil {
-		return account.ErrDelivery
+		return deliveryErr(ctx)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -114,12 +125,12 @@ func (s *SMTP) Send(ctx context.Context, m account.Message) error {
 	} else {
 		c, err = smtp.NewClientStartTLS(conn, cfg)
 		if err != nil {
-			return account.ErrDelivery
+			return deliveryErr(ctx)
 		}
 	}
 	defer c.Close()
 	if s.user != "" && c.Auth(sasl.NewPlainClient("", s.user, s.password)) != nil {
-		return account.ErrDelivery
+		return deliveryErr(ctx)
 	}
 	_, domain, _ := strings.Cut(s.from, "@")
 	body := strings.ReplaceAll(strings.ReplaceAll(m.Body, "\r\n", "\n"), "\n", "\r\n")
@@ -127,7 +138,7 @@ func (s *SMTP) Send(ctx context.Context, m account.Message) error {
 		"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n",
 		s.from, m.To, mime.QEncoding.Encode("utf-8", m.Subject), s.now().Format(time.RFC1123Z), rand.Text(), domain, body)
 	if c.SendMail(s.from, []string{m.To}, strings.NewReader(data)) != nil {
-		return account.ErrDelivery
+		return deliveryErr(ctx)
 	}
 	_ = c.Quit()
 	return nil

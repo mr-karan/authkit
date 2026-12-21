@@ -46,11 +46,12 @@ func handler(ctx context.Context, cfg login.Config, allowed string) (http.Handle
 	if allowed == "" {
 		return nil, errors.New("set ALLOWED_EMAIL to the one address allowed to sign in")
 	}
-	pending, err := memory.NewAttempts(128)
+	store, err := memory.NewAttempts(128)
 	if err != nil {
 		return nil, err
 	}
-	client, err := login.New(ctx, cfg, pending)
+	cfg.Store = store
+	client, err := login.New(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,11 @@ func handler(ctx context.Context, cfg login.Config, allowed string) (http.Handle
 			http.Error(w, "Sign-in unavailable", http.StatusServiceUnavailable)
 		}
 	}
-	start, callback, err := loginhttp.New(client).Handlers(cfg.Providers[0].Key, signIn, failed)
+	web, err := loginhttp.New(loginhttp.Config{Client: client})
+	if err != nil {
+		return nil, err
+	}
+	start, callback, err := web.Handlers(cfg.Providers[0].Key, signIn, failed)
 	if err != nil {
 		return nil, err
 	}

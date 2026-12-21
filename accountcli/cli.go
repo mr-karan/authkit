@@ -58,9 +58,9 @@ func (e *Error) Is(target error) bool { return e != nil && e.Usage && target == 
 
 // Usage describes the commands Run accepts.
 const Usage = `Commands:
-  add --role ROLE --email ADDRESS (--password-stdin | --password-file PATH) [--if-absent] USERNAME
+  add [--role ROLE] --email ADDRESS (--password-stdin | --password-file PATH) [--if-absent] USERNAME
       Create a local account with a password.
-  add --role ROLE --oidc-issuer URL --oidc-subject SUBJECT [--email ADDRESS] [--if-absent] USERNAME
+  add [--role ROLE] --oidc-issuer URL --oidc-subject SUBJECT [--email ADDRESS] [--if-absent] USERNAME
       Provision an account for an exact OIDC identity.
   passwd (--password-stdin | --password-file PATH) USERNAME
       Replace a local password and end every session of the account.
@@ -71,9 +71,10 @@ const Usage = `Commands:
   delete USERNAME         Remove the account and its sessions.
   list                    Show every account.
 
-Flags may follow the username. --if-absent succeeds without changes when the
-username exists. --password-stdin reads one line from standard input, which
-must not be a terminal. A password file holds one line.
+Flags may follow the username. --role is required when roles are configured.
+--if-absent succeeds without changes when the username exists.
+--password-stdin reads one line from standard input, which must not be a
+terminal. A password file holds one line.
 `
 
 // Run executes one command against svc. args excludes the program and
@@ -138,7 +139,7 @@ func Run(ctx context.Context, svc *account.Service, args []string, stdin io.Read
 		return list(ctx, svc, stdout)
 	case "add":
 		switch {
-		case *role == "":
+		case svc.HasRoles() && *role == "":
 			return usage("add needs --role")
 		case oidc && (*issuer == "" || *subject == ""):
 			return usage("add needs both --oidc-issuer and --oidc-subject")

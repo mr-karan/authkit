@@ -3,7 +3,6 @@ package accountcli_test
 import (
 	"bytes"
 	"crypto/rand"
-	"database/sql"
 	"errors"
 	"io"
 	"net/http/httptest"
@@ -14,8 +13,7 @@ import (
 
 	"github.com/mr-karan/authkit/account"
 	"github.com/mr-karan/authkit/accountcli"
-	"github.com/mr-karan/authkit/store/sqlite"
-	_ "modernc.org/sqlite"
+	"github.com/mr-karan/authkit/store/memory"
 )
 
 func check(t *testing.T, err error) {
@@ -27,19 +25,14 @@ func check(t *testing.T, err error) {
 
 func service(t *testing.T) *account.Service {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
+	s, err := account.New(account.Config{
+		Store:      memory.NewAccounts(),
+		Origin:     "https://app.example",
+		CookieName: "app",
+		Passwords:  true,
+		Roles:      map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
+	})
 	check(t, err)
-	t.Cleanup(func() { db.Close() })
-	for _, step := range sqlite.AccountMigrations {
-		_, err := db.Exec(step)
-		check(t, err)
-	}
-	st, err := sqlite.NewAccounts(db)
-	check(t, err)
-	s, err := account.New(account.Config{Store: st, Origin: "https://app.example", CookieName: "app", Passwords: true,
-		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}}})
-	check(t, err)
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -133,22 +126,15 @@ func TestRun(t *testing.T) {
 }
 
 func TestCustomMinPasswordLengthMessage(t *testing.T) {
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "users.db")+"?_pragma=busy_timeout(5000)")
-	check(t, err)
-	t.Cleanup(func() { db.Close() })
-	for _, step := range sqlite.AccountMigrations {
-		_, err := db.Exec(step)
-		check(t, err)
-	}
-	st, err := sqlite.NewAccounts(db)
-	check(t, err)
 	s, err := account.New(account.Config{
-		Store: st, Origin: "https://app.example", CookieName: "app",
-		Passwords: true, MinPasswordLength: 10,
-		Roles: map[string][]string{"member": {"view"}},
+		Store:             memory.NewAccounts(),
+		Origin:            "https://app.example",
+		CookieName:        "app",
+		Passwords:         true,
+		MinPasswordLength: 10,
+		Roles:             map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
 
 	err = accountcli.Run(t.Context(), s, []string{"add", "--role", "member", "--email", "a@example.org", "--password-stdin", "alice"}, strings.NewReader("short\n"), io.Discard)
 	var ce *accountcli.Error
@@ -157,6 +143,35 @@ func TestCustomMinPasswordLengthMessage(t *testing.T) {
 	}
 	if strings.Contains(ce.Error(), "account:") || ce.Error() != ce.Reason {
 		t.Fatalf("error duplicated wrapped cause: %q", ce.Error())
+	}
+}
+
+func TestAddWithoutRoles(t *testing.T) {
+	ctx := t.Context()
+	s, err := account.New(account.Config{
+		Store:      memory.NewAccounts(),
+		Origin:     "https://app.example",
+		CookieName: "app",
+		Passwords:  true,
+		Roles:      nil,
+	})
+	check(t, err)
+
+	var out bytes.Buffer
+	pw := rand.Text()
+	check(t, accountcli.Run(ctx, s, []string{"add", "--email", "alice@example.org", "--password-stdin", "alice"}, strings.NewReader(pw+"\n"), &out))
+	check(t, s.SignInPassword(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), "alice", pw))
+	check(t, accountcli.Run(ctx, s, []string{"add", "--oidc-issuer", "https://idp.example", "--oidc-subject", "s-1", "sam"}, nil, &out))
+
+	records, err := s.List(ctx)
+	check(t, err)
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want 2", len(records))
+	}
+	for _, r := range records {
+		if r.Role != "" {
+			t.Fatalf("account %q got role %q, want empty", r.Username, r.Role)
+		}
 	}
 }
 

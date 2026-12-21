@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
+	"github.com/mr-karan/authkit/ratelimit"
 	"github.com/mr-karan/authkit/store/memory"
 	"github.com/mr-karan/authkit/store/sqlite"
 	_ "modernc.org/sqlite"
@@ -62,12 +64,12 @@ func run() error {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	// Only this disposable demo database is initialized by the program.
-	for _, step := range sqlite.AccountMigrations {
+	for _, step := range sqlite.AccountMigrations() {
 		if _, err = db.ExecContext(ctx, step); err != nil {
 			return err
 		}
 	}
-	st, err := sqlite.NewAccounts(db)
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db})
 	if err != nil {
 		return err
 	}
@@ -84,19 +86,35 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer accounts.Close()
+	web, err := accounthttp.New(accounthttp.Config{
+		Accounts: accounts,
+		OnError:  func(err error) { log.Print(err) },
+	})
+	if err != nil {
+		return err
+	}
+	defer web.Close()
 	if err := accounts.Invite(ctx, "admin", "admin@example.org", "admin"); err != nil {
 		return err
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/auth/", accounts.Routes())
-	mux.Handle("/invite-member", accounts.InviteHandler("member"))
-	mux.Handle("GET /reports", accounts.Require("reports.read", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inviteMember, err := web.InviteHandler("member")
+	if err != nil {
+		return err
+	}
+	reports, err := web.Require("reports.read", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := account.Current(r)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintf(w, "Reports for %s (%s)\n", u.Username, u.Role)
-	})))
+	}))
+	if err != nil {
+		return err
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/auth/", web.Routes())
+	mux.Handle("/invite-member", inviteMember)
+	mux.Handle("GET /reports", reports)
 	useOIDC := os.Getenv("OIDC_ISSUER") != ""
 	if useOIDC {
 		if err := registerOIDC(ctx, mux, accounts); err != nil {
@@ -124,7 +142,7 @@ func run() error {
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdown)
+		return errors.Join(srv.Shutdown(shutdown), web.Shutdown(shutdown))
 	}
 }
 
@@ -145,17 +163,27 @@ func registerOIDC(ctx context.Context, mux *http.ServeMux, accounts *account.Ser
 		return err
 	}
 	client, err := login.New(ctx, login.Config{
-		CookiePrefix: "demo", AllowLoopbackHTTP: true,
+		Store: store, CookiePrefix: "demo", AllowLoopbackHTTP: true,
 		Providers: []login.Provider{{
 			Key: "work", Issuer: issuer, ClientID: os.Getenv("OIDC_CLIENT_ID"),
 			CallbackURL: origin + "/callback", Auth: login.PublicClient(),
 			Scopes: []string{"email"}, ReturnPrefix: "/reports", Fallback: "/reports",
 		}},
-	}, store)
+	})
 	if err != nil {
 		return err
 	}
-	start, finish, err := loginhttp.New(client).WithStartLimit(5, 20).Handlers("work", accounts.AdmitOIDC(admit),
+	limiter, err := ratelimit.NewMemory(ratelimit.MemoryConfig{})
+	if err != nil {
+		return err
+	}
+	oidcWeb, err := loginhttp.New(loginhttp.Config{
+		Client: client, Limiter: limiter, Limit: 20, Window: time.Minute,
+	})
+	if err != nil {
+		return err
+	}
+	start, finish, err := oidcWeb.Handlers("work", accounts.AdmitOIDC(admit),
 		func(w http.ResponseWriter, r *http.Request, err error) { http.Error(w, "Sign-in failed", 403) })
 	if err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/store/sqlite"
 	"github.com/mr-karan/authkit/store/storetest"
@@ -24,7 +25,7 @@ import (
 func migratedAccountDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db := sqliteDB(t, false)
-	for _, step := range sqlite.AccountMigrations {
+	for _, step := range sqlite.AccountMigrations() {
 		_, err := db.Exec(step)
 		check(t, err)
 	}
@@ -33,7 +34,15 @@ func migratedAccountDB(t *testing.T) *sql.DB {
 
 func TestAccountsConformance(t *testing.T) {
 	storetest.TestAccounts(t, func(t *testing.T) account.Store {
-		st, err := sqlite.NewAccounts(migratedAccountDB(t))
+		st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: migratedAccountDB(t)})
+		check(t, err)
+		return st
+	})
+}
+
+func TestSessionsConformance(t *testing.T) {
+	storetest.TestSessions(t, func(t *testing.T) account.SessionStore {
+		st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: migratedAccountDB(t)})
 		check(t, err)
 		return st
 	})
@@ -49,26 +58,26 @@ func TestAttemptsConformance(t *testing.T) {
 			return db
 		}
 		db := open()
-		for _, step := range sqlite.AttemptMigrations {
+		for _, step := range sqlite.AttemptMigrations() {
 			_, err := db.Exec(step)
 			check(t, err)
 		}
-		a, err := sqlite.NewAttempts(db, capacity)
+		a, err := sqlite.NewAttempts(sqlite.AttemptsConfig{DB: db, Capacity: capacity})
 		check(t, err)
-		b, err := sqlite.NewAttempts(open(), capacity)
+		b, err := sqlite.NewAttempts(sqlite.AttemptsConfig{DB: open(), Capacity: capacity})
 		check(t, err)
 		return a, b
 	})
 }
 
 func TestInvalidStores(t *testing.T) {
-	if _, err := sqlite.NewAccounts(nil); err == nil {
+	if _, err := sqlite.NewAccounts(sqlite.AccountsConfig{}); err == nil {
 		t.Fatal("accepted nil db")
 	}
-	if _, err := sqlite.NewAttempts(nil, 1); err == nil {
+	if _, err := sqlite.NewAttempts(sqlite.AttemptsConfig{Capacity: 1}); err == nil {
 		t.Fatal("accepted nil db")
 	}
-	if _, err := sqlite.NewAttempts(sqliteDB(t, false), 0); err == nil {
+	if _, err := sqlite.NewAttempts(sqlite.AttemptsConfig{DB: sqliteDB(t, false)}); err == nil {
 		t.Fatal("accepted zero capacity")
 	}
 }
@@ -80,7 +89,7 @@ func TestReadDB(t *testing.T) {
 	check(t, err)
 	t.Cleanup(func() { writer.Close() })
 	writer.SetMaxOpenConns(1)
-	for _, step := range sqlite.AccountMigrations {
+	for _, step := range sqlite.AccountMigrations() {
 		_, err := writer.Exec(step)
 		check(t, err)
 	}
@@ -88,14 +97,16 @@ func TestReadDB(t *testing.T) {
 	check(t, err)
 	t.Cleanup(func() { reader.Close() })
 
-	st, err := sqlite.NewAccounts(writer, sqlite.WithReadDB(reader))
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: writer, ReadDB: reader})
 	check(t, err)
 	s, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
+	web, err := accounthttp.New(accounthttp.Config{Accounts: s})
+	check(t, err)
+	t.Cleanup(func() { check(t, web.Close()) })
 	pw := rand.Text()
 	_, err = s.CreateLocal(t.Context(), "alice", "alice@example.org", "member", pw)
 	check(t, err)
@@ -104,7 +115,7 @@ func TestReadDB(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Origin", origin)
 	w := httptest.NewRecorder()
-	s.Routes().ServeHTTP(w, r)
+	web.Routes().ServeHTTP(w, r)
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("login got %d", w.Code)
 	}
@@ -130,18 +141,17 @@ func TestReadDB(t *testing.T) {
 		t.Fatalf("List queued behind the writer: %v", err)
 	}
 
-	primarySt, err := sqlite.NewAccounts(writer)
+	primarySt, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: writer})
 	check(t, err)
 	primary, err := account.New(account.Config{
 		Store: primarySt, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
-	t.Cleanup(primary.Close)
 	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := primary.Authenticate(get(short)); !errors.Is(err, account.ErrUnavailable) {
-		t.Fatalf("got %v, want ErrUnavailable from a busy writer", err)
+	if _, err := primary.Authenticate(get(short)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context deadline exceeded from a busy writer", err)
 	}
 }
 
@@ -160,14 +170,13 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 	const origin = "https://app.example"
 	ctx := t.Context()
 	box := make(memInbox, 8)
-	st, err := sqlite.NewAccounts(migratedAccountDB(t))
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: migratedAccountDB(t)})
 	check(t, err)
 	s, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true, Mailer: box,
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
 
 	check(t, s.Invite(ctx, "alice", "alice@example.org", "admin"))
 	msg := <-box
@@ -199,22 +208,30 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 func TestUnknownRoleKeepsPreviousSession(t *testing.T) {
 	const origin = "https://app.example"
 	ctx := t.Context()
-	st, err := sqlite.NewAccounts(migratedAccountDB(t))
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: migratedAccountDB(t)})
 	check(t, err)
 	s, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
+	web, err := accounthttp.New(accounthttp.Config{Accounts: s})
+	check(t, err)
+	t.Cleanup(func() { check(t, web.Close()) })
 
 	alicePW, bobPW := rand.Text(), rand.Text()
 	_, err = s.CreateLocal(ctx, "alice", "alice@example.org", "member", alicePW)
 	check(t, err)
 	bobID, err := s.CreateLocal(ctx, "bob", "bob@example.org", "member", bobPW)
 	check(t, err)
-	_, err = st.SetRole(ctx, bobID, "retired")
-	check(t, err)
+	check(t, st.Tx(ctx, func(tx account.AccountTx) error {
+		bob, err := tx.Get(ctx, account.Lookup{ID: bobID})
+		if err != nil {
+			return err
+		}
+		bob.Role = "retired"
+		return tx.Update(ctx, bob)
+	}))
 
 	login := func(user, pw string, ck *http.Cookie) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", origin+"/auth/login", strings.NewReader(url.Values{"username": {user}, "password": {pw}}.Encode()))
@@ -224,7 +241,7 @@ func TestUnknownRoleKeepsPreviousSession(t *testing.T) {
 			r.AddCookie(ck)
 		}
 		w := httptest.NewRecorder()
-		s.Routes().ServeHTTP(w, r)
+		web.Routes().ServeHTTP(w, r)
 		return w
 	}
 	w := login("alice", alicePW, nil)
@@ -250,14 +267,16 @@ func TestDeleteForeignKeyKeepsSessions(t *testing.T) {
 	_, err := db.Exec(`PRAGMA foreign_keys = ON;
 		CREATE TABLE app_items (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES authkit_users(id));`)
 	check(t, err)
-	st, err := sqlite.NewAccounts(db)
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db})
 	check(t, err)
 	s, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
+	web, err := accounthttp.New(accounthttp.Config{Accounts: s})
+	check(t, err)
+	t.Cleanup(func() { check(t, web.Close()) })
 
 	pw := rand.Text()
 	id, err := s.CreateLocal(ctx, "alice", "alice@example.org", "member", pw)
@@ -269,7 +288,7 @@ func TestDeleteForeignKeyKeepsSessions(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Origin", origin)
 	w := httptest.NewRecorder()
-	s.Routes().ServeHTTP(w, r)
+	web.Routes().ServeHTTP(w, r)
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("login got %d", w.Code)
 	}

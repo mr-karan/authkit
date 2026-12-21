@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"embed"
 	"errors"
+	"slices"
 
 	"github.com/mr-karan/authkit/internal/sqlstore"
 )
@@ -15,20 +16,20 @@ import (
 //go:embed migrations
 var migrations embed.FS
 
-// AccountMigrations lists the SQLite account schema steps in order. Apply each
-// step once, in its own transaction, and record how many steps ran. Later
-// releases only append steps. SQLite step 2 rebuilds authkit_users; see its
-// header comments and the operations guide before applying to an existing
+var (
+	accountMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "account")
+	attemptMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "attempt")
+)
+
+// AccountMigrations returns a copy of the ordered account schema steps.
+// Apply each step once in its own transaction and record how many steps ran.
+// Later releases only append steps. SQLite step 2 rebuilds authkit_users.
+// Read its header comments and the operations guide before applying it to a
 // populated table.
-var AccountMigrations []string
+func AccountMigrations() []string { return slices.Clone(accountMigrations) }
 
-// AttemptMigrations lists the SQLite pending-OIDC-attempt schema steps in order.
-var AttemptMigrations []string
-
-func init() {
-	AccountMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "account")
-	AttemptMigrations = sqlstore.LoadMigrations(migrations, "sqlite", "attempt")
-}
+// AttemptMigrations returns a copy of the ordered pending login schema steps.
+func AttemptMigrations() []string { return slices.Clone(attemptMigrations) }
 
 // AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
 // have been applied to db's main schema (authkit_users, authkit_sessions, and

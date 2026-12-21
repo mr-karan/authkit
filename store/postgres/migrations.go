@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"embed"
 	"errors"
+	"slices"
 
 	"github.com/mr-karan/authkit/internal/sqlstore"
 )
@@ -15,19 +16,18 @@ import (
 //go:embed migrations
 var migrations embed.FS
 
-// AccountMigrations lists the PostgreSQL account schema steps in order. Apply
-// each step once, in its own transaction, and record how many steps ran.
+var (
+	accountMigrations = sqlstore.LoadMigrations(migrations, "postgres", "account")
+	attemptMigrations = sqlstore.LoadMigrations(migrations, "postgres", "attempt")
+)
+
+// AccountMigrations returns a copy of the ordered account schema steps.
+// Apply each step once in its own transaction and record how many steps ran.
 // Later releases only append steps.
-var AccountMigrations []string
+func AccountMigrations() []string { return slices.Clone(accountMigrations) }
 
-// AttemptMigrations lists the PostgreSQL pending-OIDC-attempt schema steps in
-// order.
-var AttemptMigrations []string
-
-func init() {
-	AccountMigrations = sqlstore.LoadMigrations(migrations, "postgres", "account")
-	AttemptMigrations = sqlstore.LoadMigrations(migrations, "postgres", "attempt")
-}
+// AttemptMigrations returns a copy of the ordered pending login schema steps.
+func AttemptMigrations() []string { return slices.Clone(attemptMigrations) }
 
 // AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
 // have been applied to db so authkit_users (with step 2's oidc_groups column)

@@ -17,11 +17,17 @@ type Attempts struct {
 
 var _ login.AttemptStore = (*Attempts)(nil)
 
+// AttemptsConfig configures the pending login store.
+type AttemptsConfig struct {
+	DB       *sql.DB
+	Capacity int // Positive limit shared by all handles.
+}
+
 // NewAttempts wraps an application-owned PostgreSQL database with
 // AttemptMigrations already applied. Configure the same capacity on every
 // replica sharing the tables.
-func NewAttempts(db *sql.DB, capacity int) (*Attempts, error) {
-	core, err := sqlstore.NewAttempts(db, capacity, dialect)
+func NewAttempts(cfg AttemptsConfig) (*Attempts, error) {
+	core, err := sqlstore.NewAttempts(cfg.DB, cfg.Capacity, dialect)
 	if err != nil {
 		return nil, err
 	}

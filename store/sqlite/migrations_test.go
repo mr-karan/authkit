@@ -20,26 +20,37 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func TestMigrationCopies(t *testing.T) {
+	for _, steps := range []func() []string{sqlite.AccountMigrations, sqlite.AttemptMigrations} {
+		first := steps()
+		first[0] = ""
+		if steps()[0] == "" {
+			t.Fatal("changing a returned migration affected a later call")
+		}
+	}
+}
+
 // Released steps never change. Hashes match authkit v0.3.0 byte for byte.
 func TestReleasedMigrations(t *testing.T) {
+	accounts, attempts := sqlite.AccountMigrations(), sqlite.AttemptMigrations()
 	wantAccount := []string{
 		"acc7ab50c3ee1a59b4324fb63aa8e73ed5a9fba900502ea4eb199763d929d2c8",
 		"2e73448ea9ceb2556e3b527080efc2a78d2b23dc53f73f604241b68aa8ca00b8",
 	}
-	if len(sqlite.AccountMigrations) != len(wantAccount) {
-		t.Fatalf("%d account steps, want %d", len(sqlite.AccountMigrations), len(wantAccount))
+	if len(accounts) != len(wantAccount) {
+		t.Fatalf("%d account steps, want %d", len(accounts), len(wantAccount))
 	}
 	for i, want := range wantAccount {
-		sum := sha256.Sum256([]byte(sqlite.AccountMigrations[i]))
+		sum := sha256.Sum256([]byte(accounts[i]))
 		if got := hex.EncodeToString(sum[:]); got != want {
 			t.Fatalf("account step %d sha256 = %s, want %s", i+1, got, want)
 		}
 	}
 	const wantAttempt = "7cda08ed7496e7838449cb5a32ad209b248e1b85c028cef7e83e765aa936ef77"
-	if len(sqlite.AttemptMigrations) != 1 {
-		t.Fatalf("%d attempt steps, want 1", len(sqlite.AttemptMigrations))
+	if len(attempts) != 1 {
+		t.Fatalf("%d attempt steps, want 1", len(attempts))
 	}
-	sum := sha256.Sum256([]byte(sqlite.AttemptMigrations[0]))
+	sum := sha256.Sum256([]byte(attempts[0]))
 	if got := hex.EncodeToString(sum[:]); got != wantAttempt {
 		t.Fatalf("attempt step 1 sha256 = %s, want %s", got, wantAttempt)
 	}
@@ -89,11 +100,11 @@ func TestMigrations(t *testing.T) {
 		_, err := db.Exec(q)
 		check(t, err)
 	}
-	exec(sqlite.AccountMigrations[0])
+	exec(sqlite.AccountMigrations()[0])
 	exec(`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','alice@example.org','admin','hash')`)
 	exec(`INSERT INTO authkit_users (id,username,email,role,issuer,subject) VALUES ('u2','sam','sam@example.org','member','https://idp.example','s-2')`)
 	exec(`INSERT INTO authkit_sessions (digest,user_id,revision,expires) VALUES ('d1','u1',1,4102444800)`)
-	for _, step := range sqlite.AccountMigrations[1:] {
+	for _, step := range sqlite.AccountMigrations()[1:] {
 		check(t, apply(t, db, step))
 	}
 
@@ -127,7 +138,7 @@ func TestMigrations(t *testing.T) {
 func appTable(t *testing.T, db *sql.DB, action string) {
 	t.Helper()
 	for _, q := range []string{
-		sqlite.AccountMigrations[0],
+		sqlite.AccountMigrations()[0],
 		`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ` + action + `)`,
 		`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','a@example.org','admin','h')`,
 		`INSERT INTO authkit_sessions (digest,user_id,revision,expires) VALUES ('d1','u1',1,4102444800)`,
@@ -157,19 +168,19 @@ func TestSQLiteMigrationKeepsAppRows(t *testing.T) {
 
 			tx, err := db.Begin()
 			check(t, err)
-			_, err = tx.Exec(sqlite.AccountMigrations[1])
+			_, err = tx.Exec(sqlite.AccountMigrations()[1])
 			tx.Rollback()
 			if err == nil || !strings.Contains(err.Error(), "foreign_keys") {
 				t.Fatalf("step ran with foreign keys on: %v", err)
 			}
-			if _, err := db.Exec(sqlite.AccountMigrations[1]); err == nil {
+			if _, err := db.Exec(sqlite.AccountMigrations()[1]); err == nil {
 				t.Fatal("step ran outside a transaction with foreign keys on")
 			}
 			if n, o := owner(t, db); n != 1 || o.String != "u1" {
 				t.Fatalf("refused step changed app rows: %d %v", n, o)
 			}
 
-			check(t, apply(t, db, sqlite.AccountMigrations[1]))
+			check(t, apply(t, db, sqlite.AccountMigrations()[1]))
 			if n, o := owner(t, db); n != 1 || o.String != "u1" {
 				t.Fatalf("step changed app rows: %d %v", n, o)
 			}
@@ -209,13 +220,13 @@ func TestSQLiteMigrationWithView(t *testing.T) {
 		appTable(t, db, "")
 		_, err := db.Exec(o.create)
 		check(t, err)
-		if err := apply(t, db, sqlite.AccountMigrations[1]); err == nil || !strings.Contains(err.Error(), "authkit_users") {
+		if err := apply(t, db, sqlite.AccountMigrations()[1]); err == nil || !strings.Contains(err.Error(), "authkit_users") {
 			t.Fatalf("step ran under a dependent object: %v", err)
 		}
 		if n, ref := owner(t, db); n != 1 || ref.String != "u1" {
 			t.Fatal("failed step changed data")
 		}
-		check(t, apply(t, db, o.drop, sqlite.AccountMigrations[1], o.create))
+		check(t, apply(t, db, o.drop, sqlite.AccountMigrations()[1], o.create))
 		_, err = db.Exec(`INSERT INTO reports (id,owner) VALUES (2,'u1')`)
 		check(t, err)
 		var objects, revision int
@@ -230,7 +241,7 @@ func TestSQLiteMigrationWithView(t *testing.T) {
 func TestSQLiteFreshInstallWithForeignKeys(t *testing.T) {
 	db := sqliteDB(t, true)
 	for _, q := range []string{
-		sqlite.AccountMigrations[0],
+		sqlite.AccountMigrations()[0],
 		`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
 		`INSERT INTO reports (id,owner) VALUES (1,NULL),(2,NULL)`,
 	} {
@@ -239,7 +250,7 @@ func TestSQLiteFreshInstallWithForeignKeys(t *testing.T) {
 	}
 	tx, err := db.Begin()
 	check(t, err)
-	_, err = tx.Exec(sqlite.AccountMigrations[1])
+	_, err = tx.Exec(sqlite.AccountMigrations()[1])
 	check(t, err)
 	check(t, tx.Commit())
 
@@ -271,7 +282,7 @@ func refuses(t *testing.T, db *sql.DB, cause string) {
 	tx, err := db.Begin()
 	check(t, err)
 	defer tx.Rollback()
-	if _, err := tx.Exec(sqlite.AccountMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+	if _, err := tx.Exec(sqlite.AccountMigrations()[1]); err == nil || !strings.Contains(err.Error(), cause) {
 		t.Fatalf("got %v, want %q", err, cause)
 	}
 }
@@ -281,13 +292,13 @@ func TestSQLiteStepTwoRefusesUnknownShapes(t *testing.T) {
 		for _, fk := range []bool{false, true} {
 			db := sqliteDB(t, fk)
 			appTable(t, db, "ON DELETE CASCADE")
-			check(t, apply(t, db, sqlite.AccountMigrations[1]))
+			check(t, apply(t, db, sqlite.AccountMigrations()[1]))
 			_, err := db.Exec(`INSERT INTO authkit_users (id,username,role,issuer,subject,oidc_groups)
 				VALUES ('u2','sam','member','https://idp.example','s-2','["ops"]')`)
 			check(t, err)
 			if fk {
 				refuses(t, db, "step 2 already applied")
-			} else if err := apply(t, db, sqlite.AccountMigrations[1]); err == nil || !strings.Contains(err.Error(), "step 2 already applied") {
+			} else if err := apply(t, db, sqlite.AccountMigrations()[1]); err == nil || !strings.Contains(err.Error(), "step 2 already applied") {
 				t.Fatalf("rerun: %v", err)
 			}
 			var groups sql.NullString
@@ -301,7 +312,7 @@ func TestSQLiteStepTwoRefusesUnknownShapes(t *testing.T) {
 		for _, column := range []string{"nickname TEXT", "label TEXT GENERATED ALWAYS AS (username || '!') VIRTUAL"} {
 			for _, populated := range []bool{false, true} {
 				db := sqliteDB(t, false)
-				_, err := db.Exec(sqlite.AccountMigrations[0])
+				_, err := db.Exec(sqlite.AccountMigrations()[0])
 				check(t, err)
 				_, err = db.Exec(`ALTER TABLE authkit_users ADD COLUMN ` + column)
 				check(t, err)
@@ -310,7 +321,7 @@ func TestSQLiteStepTwoRefusesUnknownShapes(t *testing.T) {
 					check(t, err)
 				}
 				const cause = "authkit_users has columns this step would drop"
-				if err := apply(t, db, sqlite.AccountMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+				if err := apply(t, db, sqlite.AccountMigrations()[1]); err == nil || !strings.Contains(err.Error(), cause) {
 					t.Fatalf("%s: got %v, want %q", column, err, cause)
 				}
 				var kept int
@@ -337,7 +348,7 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 		}
 		t.Run("fresh "+o.name, func(t *testing.T) {
 			db := sqliteDB(t, true)
-			for _, q := range []string{sqlite.AccountMigrations[0],
+			for _, q := range []string{sqlite.AccountMigrations()[0],
 				`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
 				o.create} {
 				_, err := db.Exec(q)
@@ -350,7 +361,7 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 			tx, err := db.Begin()
 			check(t, err)
 			defer tx.Rollback()
-			for _, q := range []string{o.drop, sqlite.AccountMigrations[1], o.create} {
+			for _, q := range []string{o.drop, sqlite.AccountMigrations()[1], o.create} {
 				_, err := tx.Exec(q)
 				check(t, err)
 			}
@@ -364,13 +375,13 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 			appTable(t, db, "ON DELETE CASCADE")
 			_, err := db.Exec(o.create)
 			check(t, err)
-			if err := apply(t, db, sqlite.AccountMigrations[1]); err == nil || !strings.Contains(err.Error(), cause) {
+			if err := apply(t, db, sqlite.AccountMigrations()[1]); err == nil || !strings.Contains(err.Error(), cause) {
 				t.Fatalf("got %v, want %q", err, cause)
 			}
 			if n, owner := owner(t, db); n != 1 || owner.String != "u1" || !present(db) {
 				t.Fatal("refused step changed the database")
 			}
-			check(t, apply(t, db, o.drop, sqlite.AccountMigrations[1], o.create))
+			check(t, apply(t, db, o.drop, sqlite.AccountMigrations()[1], o.create))
 			if !present(db) {
 				t.Fatal("object lost")
 			}
@@ -379,8 +390,8 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
-	if len(sqlite.AccountMigrations) != 2 {
-		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(sqlite.AccountMigrations))
+	if len(sqlite.AccountMigrations()) != 2 {
+		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(sqlite.AccountMigrations()))
 	}
 	ctx := t.Context()
 	if _, err := sqlite.AccountsReady(ctx, nil); err == nil {
@@ -402,7 +413,7 @@ func TestAccountsReady(t *testing.T) {
 	}
 	_, err = db.Exec(`DROP TABLE temp.authkit_users; DROP TABLE temp.authkit_sessions`)
 	check(t, err)
-	_, err = db.Exec(sqlite.AccountMigrations[0])
+	_, err = db.Exec(sqlite.AccountMigrations()[0])
 	check(t, err)
 	_, err = db.Exec(`CREATE TEMP TABLE authkit_users (id TEXT, oidc_groups TEXT)`)
 	check(t, err)
@@ -413,7 +424,7 @@ func TestAccountsReady(t *testing.T) {
 	}
 	_, err = db.Exec(`DROP TABLE temp.authkit_users`)
 	check(t, err)
-	_, err = db.Exec(sqlite.AccountMigrations[1])
+	_, err = db.Exec(sqlite.AccountMigrations()[1])
 	check(t, err)
 	ready, err = sqlite.AccountsReady(ctx, db)
 	check(t, err)

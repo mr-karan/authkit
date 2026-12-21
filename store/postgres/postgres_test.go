@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -21,14 +22,19 @@ import (
 	"github.com/mr-karan/authkit/store/storetest"
 )
 
+func migratedAccountDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, _ := openIsolatedSchema(t)
+	for _, step := range postgres.AccountMigrations() {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	return db
+}
+
 func TestAccountsConformance(t *testing.T) {
 	storetest.TestAccounts(t, func(t *testing.T) account.Store {
-		db, _ := openIsolatedSchema(t)
-		for _, step := range postgres.AccountMigrations {
-			_, err := db.Exec(step)
-			check(t, err)
-		}
-		st, err := postgres.NewAccounts(db)
+		st, err := postgres.NewAccounts(postgres.AccountsConfig{DB: migratedAccountDB(t)})
 		check(t, err)
 		return st
 	})
@@ -42,7 +48,7 @@ func TestAttemptsConformance(t *testing.T) {
 	storetest.TestAttempts(t, func(t *testing.T, capacity int) (login.AttemptStore, login.AttemptStore) {
 		db, schema := openIsolatedSchema(t)
 		db.SetMaxOpenConns(1)
-		for _, step := range postgres.AttemptMigrations {
+		for _, step := range postgres.AttemptMigrations() {
 			_, err := db.Exec(step)
 			check(t, err)
 		}
@@ -52,23 +58,23 @@ func TestAttemptsConformance(t *testing.T) {
 		db2 := stdlib.OpenDB(*cfg)
 		db2.SetMaxOpenConns(1)
 		t.Cleanup(func() { db2.Close() })
-		a, err := postgres.NewAttempts(db, capacity)
+		a, err := postgres.NewAttempts(postgres.AttemptsConfig{DB: db, Capacity: capacity})
 		check(t, err)
-		b, err := postgres.NewAttempts(db2, capacity)
+		b, err := postgres.NewAttempts(postgres.AttemptsConfig{DB: db2, Capacity: capacity})
 		check(t, err)
 		return a, b
 	})
 }
 
 func TestInvalidStores(t *testing.T) {
-	if _, err := postgres.NewAccounts(nil); err == nil {
+	if _, err := postgres.NewAccounts(postgres.AccountsConfig{}); err == nil {
 		t.Fatal("accepted nil db")
 	}
-	if _, err := postgres.NewAttempts(nil, 1); err == nil {
+	if _, err := postgres.NewAttempts(postgres.AttemptsConfig{Capacity: 1}); err == nil {
 		t.Fatal("accepted nil db")
 	}
 	db := new(sql.DB)
-	if _, err := postgres.NewAttempts(db, 0); err == nil {
+	if _, err := postgres.NewAttempts(postgres.AttemptsConfig{DB: db}); err == nil {
 		t.Fatal("accepted zero capacity")
 	}
 }
@@ -86,12 +92,8 @@ func (i memInbox) Send(ctx context.Context, m account.Message) error {
 
 func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 	const origin = "https://app.example"
-	db, _ := openIsolatedSchema(t)
-	for _, step := range postgres.AccountMigrations {
-		_, err := db.Exec(step)
-		check(t, err)
-	}
-	st, err := postgres.NewAccounts(db)
+	db := migratedAccountDB(t)
+	st, err := postgres.NewAccounts(postgres.AccountsConfig{DB: db})
 	check(t, err)
 	box := make(memInbox, 8)
 	s, err := account.New(account.Config{
@@ -99,7 +101,6 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
 
 	ctx := t.Context()
 	check(t, s.Invite(ctx, "alice", "alice@example.org", "admin"))
@@ -127,17 +128,21 @@ func TestServiceLifecycleAndAdmitOIDC(t *testing.T) {
 }
 
 func TestConcurrentUpdateOIDCEmailConflict(t *testing.T) {
-	db, _ := openIsolatedSchema(t)
+	db := migratedAccountDB(t)
 	db.SetMaxOpenConns(4)
-	for _, step := range postgres.AccountMigrations {
-		_, err := db.Exec(step)
-		check(t, err)
-	}
-	st, err := postgres.NewAccounts(db)
+	st, err := postgres.NewAccounts(postgres.AccountsConfig{DB: db})
 	check(t, err)
 	ctx := t.Context()
-	check(t, st.Create(ctx, account.StoredUser{ID: "u1", Username: "u1", Role: "member", Revision: 1, Issuer: "https://idp.example", Subject: "s1"}))
-	check(t, st.Create(ctx, account.StoredUser{ID: "u2", Username: "u2", Role: "member", Revision: 1, Issuer: "https://idp.example", Subject: "s2"}))
+	check(t, st.Tx(ctx, func(tx account.AccountTx) error {
+		for _, id := range []string{"u1", "u2"} {
+			if err := tx.Create(ctx, account.StoredUser{
+				ID: id, Username: id, Role: "member", Revision: 1, Issuer: "https://idp.example", Subject: id,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 
 	for i := range 20 {
 		email := fmt.Sprintf("shared-%d@example.org", i)
@@ -147,8 +152,14 @@ func TestConcurrentUpdateOIDCEmailConflict(t *testing.T) {
 		for _, id := range []string{"u1", "u2"} {
 			wg.Go(func() {
 				<-start
-				_, uerr := st.UpdateOIDC(ctx, id, account.OIDCUpdate{SetEmail: true, Email: email})
-				errs <- uerr
+				errs <- st.Tx(ctx, func(tx account.AccountTx) error {
+					u, err := tx.Get(ctx, account.Lookup{ID: id})
+					if err != nil {
+						return err
+					}
+					u.Email = email
+					return tx.Update(ctx, u)
+				})
 			})
 		}
 		close(start)
@@ -168,5 +179,34 @@ func TestConcurrentUpdateOIDCEmailConflict(t *testing.T) {
 		if wins != 1 || conflicts != 1 {
 			t.Fatalf("round %d: wins=%d conflicts=%d", i, wins, conflicts)
 		}
+	}
+}
+
+// A database constraint violation would abort the PostgreSQL transaction.
+func TestInvalidLinkLeavesTransactionUsable(t *testing.T) {
+	ctx := t.Context()
+	st, err := postgres.NewAccounts(postgres.AccountsConfig{DB: migratedAccountDB(t)})
+	check(t, err)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	u := account.StoredUser{ID: "u", Username: "alice", Email: "alice@example.org", Revision: 1}
+	check(t, st.Tx(ctx, func(tx account.AccountTx) error {
+		for _, link := range []account.PendingLink{
+			{Digest: "link", Kind: account.LinkInvite},
+			{Digest: "link", Expires: now},
+			{Kind: account.LinkInvite, Expires: now},
+			{Digest: "link", Kind: "unknown", Expires: now},
+		} {
+			u.Link = link
+			if err := tx.Create(ctx, u); err == nil {
+				t.Fatal("accepted invalid link")
+			}
+		}
+		u.Link = account.PendingLink{Digest: "link", Kind: account.LinkInvite, Expires: now.Add(time.Hour)}
+		return tx.Create(ctx, u)
+	}))
+	got, err := st.Get(ctx, account.Lookup{LinkDigest: u.Link.Digest})
+	check(t, err)
+	if got.Link != u.Link || !got.ResetAfter.IsZero() {
+		t.Fatal("pending link or reset cooldown changed")
 	}
 }

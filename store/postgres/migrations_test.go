@@ -22,26 +22,37 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func TestMigrationCopies(t *testing.T) {
+	for _, steps := range []func() []string{postgres.AccountMigrations, postgres.AttemptMigrations} {
+		first := steps()
+		first[0] = ""
+		if steps()[0] == "" {
+			t.Fatal("changing a returned migration affected a later call")
+		}
+	}
+}
+
 // Released steps never change. Hashes match authkit v0.3.0 byte for byte.
 func TestReleasedMigrations(t *testing.T) {
+	accounts, attempts := postgres.AccountMigrations(), postgres.AttemptMigrations()
 	wantAccount := []string{
 		"acc7ab50c3ee1a59b4324fb63aa8e73ed5a9fba900502ea4eb199763d929d2c8",
 		"9cf4ce9607779bb862bcdf13fbc469c42f3f1ef9b7a90200eb4fb81dba571036",
 	}
-	if len(postgres.AccountMigrations) != len(wantAccount) {
-		t.Fatalf("%d account steps, want %d", len(postgres.AccountMigrations), len(wantAccount))
+	if len(accounts) != len(wantAccount) {
+		t.Fatalf("%d account steps, want %d", len(accounts), len(wantAccount))
 	}
 	for i, want := range wantAccount {
-		sum := sha256.Sum256([]byte(postgres.AccountMigrations[i]))
+		sum := sha256.Sum256([]byte(accounts[i]))
 		if got := hex.EncodeToString(sum[:]); got != want {
 			t.Fatalf("account step %d sha256 = %s, want %s", i+1, got, want)
 		}
 	}
 	const wantAttempt = "438e1e1019ededd33e6d8c79a25fe910d5511b97622fb73cf92d58bdf1574499"
-	if len(postgres.AttemptMigrations) != 1 {
-		t.Fatalf("%d attempt steps, want 1", len(postgres.AttemptMigrations))
+	if len(attempts) != 1 {
+		t.Fatalf("%d attempt steps, want 1", len(attempts))
 	}
-	sum := sha256.Sum256([]byte(postgres.AttemptMigrations[0]))
+	sum := sha256.Sum256([]byte(attempts[0]))
 	if got := hex.EncodeToString(sum[:]); got != wantAttempt {
 		t.Fatalf("attempt step 1 sha256 = %s, want %s", got, wantAttempt)
 	}
@@ -78,11 +89,11 @@ func TestMigrations(t *testing.T) {
 		_, err := db.Exec(q)
 		check(t, err)
 	}
-	exec(postgres.AccountMigrations[0])
+	exec(postgres.AccountMigrations()[0])
 	exec(`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','alice@example.org','admin','hash')`)
 	exec(`INSERT INTO authkit_users (id,username,email,role,issuer,subject) VALUES ('u2','sam','sam@example.org','member','https://idp.example','s-2')`)
 	exec(`INSERT INTO authkit_sessions (digest,user_id,revision,expires) VALUES ('d1','u1',1,4102444800)`)
-	for _, step := range postgres.AccountMigrations[1:] {
+	for _, step := range postgres.AccountMigrations()[1:] {
 		tx, err := db.BeginTx(context.Background(), nil)
 		check(t, err)
 		_, err = tx.Exec(step)
@@ -111,7 +122,7 @@ func TestMigrations(t *testing.T) {
 func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 	db, _ := openIsolatedSchema(t)
 	for _, q := range []string{
-		postgres.AccountMigrations[0],
+		postgres.AccountMigrations()[0],
 		`CREATE TABLE reports (id INTEGER PRIMARY KEY, owner TEXT REFERENCES authkit_users(id) ON DELETE CASCADE)`,
 		`CREATE VIEW admins AS SELECT id FROM authkit_users WHERE role='admin'`,
 		`INSERT INTO authkit_users (id,username,email,role,password_hash) VALUES ('u1','alice','a@example.org','admin','h')`,
@@ -122,7 +133,7 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 	}
 	tx, err := db.BeginTx(context.Background(), nil)
 	check(t, err)
-	_, err = tx.Exec(postgres.AccountMigrations[1])
+	_, err = tx.Exec(postgres.AccountMigrations()[1])
 	check(t, err)
 	check(t, tx.Commit())
 
@@ -147,8 +158,8 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
-	if len(postgres.AccountMigrations) != 2 {
-		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(postgres.AccountMigrations))
+	if len(postgres.AccountMigrations()) != 2 {
+		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(postgres.AccountMigrations()))
 	}
 	ctx := t.Context()
 	if _, err := postgres.AccountsReady(ctx, nil); err == nil {
@@ -179,14 +190,14 @@ func TestAccountsReady(t *testing.T) {
 	}
 	_, err = db.Exec(`DROP VIEW authkit_users, authkit_sessions`)
 	check(t, err)
-	_, err = db.Exec(postgres.AccountMigrations[0])
+	_, err = db.Exec(postgres.AccountMigrations()[0])
 	check(t, err)
 	ready, err = postgres.AccountsReady(ctx, db)
 	check(t, err)
 	if ready {
 		t.Fatal("step 1 only reported ready")
 	}
-	_, err = db.Exec(postgres.AccountMigrations[1])
+	_, err = db.Exec(postgres.AccountMigrations()[1])
 	check(t, err)
 	ready, err = postgres.AccountsReady(ctx, db)
 	check(t, err)
@@ -202,12 +213,12 @@ func TestAccountsReady(t *testing.T) {
 	t.Run("search_path resolution", func(t *testing.T) {
 		migratedDB, migrated := openIsolatedSchema(t)
 		migratedDB.SetMaxOpenConns(1)
-		for _, step := range postgres.AccountMigrations {
+		for _, step := range postgres.AccountMigrations() {
 			_, err := migratedDB.Exec(step)
 			check(t, err)
 		}
 		step1DB, step1 := openIsolatedSchema(t)
-		_, err := step1DB.Exec(postgres.AccountMigrations[0])
+		_, err := step1DB.Exec(postgres.AccountMigrations()[0])
 		check(t, err)
 		viewDB, views := openIsolatedSchema(t)
 		_, err = viewDB.Exec(`CREATE VIEW authkit_users AS SELECT ''::text AS id, ''::text AS oidc_groups; CREATE VIEW authkit_sessions AS SELECT ''::text AS digest`)

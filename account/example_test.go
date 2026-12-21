@@ -18,7 +18,7 @@ var errNotAdmitted = errors.New("not admitted")
 // service creates the account on first sign-in and stores the groups.
 func ExampleService_AdmitOIDC() {
 	var accounts *account.Service // from account.New
-	var web *loginhttp.Web        // from loginhttp.New(client)
+	var web *loginhttp.Web        // from loginhttp.New
 	admit := func(ctx context.Context, id login.Identity) (account.Admission, error) {
 		email, ok := id.VerifiedEmail()
 		if !ok || !login.DomainIn(email, []string{"example.org"}) {

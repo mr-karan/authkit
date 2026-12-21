@@ -10,29 +10,30 @@ import (
 	"testing"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/store/memory"
 )
 
 func TestRender(t *testing.T) {
 	ctx := t.Context()
 	st := memory.NewAccounts()
-	var pages []account.Page
-	last := func() account.Page { return pages[len(pages)-1] }
-	cfg := account.Config{
+	var pages []accounthttp.Page
+	last := func() accounthttp.Page { return pages[len(pages)-1] }
+	s, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true, Mailer: make(inbox, 8),
-		Roles:        map[string][]string{"member": {"view"}},
-		ReturnPrefix: "/app", Fallback: "/app/home", AfterLogout: "/signed-out",
-		Render: func(w http.ResponseWriter, r *http.Request, p account.Page) {
-			pages = append(pages, p)
-			w.WriteHeader(p.Status)
-			fmt.Fprintf(w, "%s|%s|%s", p.Kind, p.Message, p.Next)
-		},
-	}
-	s, err := account.New(cfg)
+		Roles: map[string][]string{"member": {"view"}},
+	})
 	check(t, err)
-	t.Cleanup(s.Close)
-	h := s.Routes()
-	open := func(path string) account.Page {
+	render := func(w http.ResponseWriter, r *http.Request, p accounthttp.Page) {
+		pages = append(pages, p)
+		w.WriteHeader(p.Status)
+		fmt.Fprintf(w, "%s|%s|%s", p.Kind, p.Message, p.Next)
+	}
+	web := newWeb(t, accounthttp.Config{
+		Accounts: s, ReturnPrefix: "/app", Fallback: "/app/home", AfterLogout: "/signed-out", Render: render,
+	})
+	h := web.Routes()
+	open := func(path string) accounthttp.Page {
 		t.Helper()
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", origin+path, nil))
@@ -43,13 +44,13 @@ func TestRender(t *testing.T) {
 	}
 
 	p := open("/auth/login?next=" + url.QueryEscape("/app/reports?x=1"))
-	if p.Kind != account.PageLogin || p.Next != "/app/reports?x=1" || !p.Passwords || !p.Recovery || p.Title == "" {
+	if p.Kind != accounthttp.PageLogin || p.Next != "/app/reports?x=1" || !p.Passwords || !p.Recovery || p.Title == "" {
 		t.Fatalf("login page %+v", p)
 	}
 	if p = open("/auth/login?next=//evil.example/app"); p.Next != "/app/home" {
 		t.Fatalf("unsafe next shown: %q", p.Next)
 	}
-	if p = open("/auth/logout"); p.Kind != account.PageLogout {
+	if p = open("/auth/logout"); p.Kind != accounthttp.PageLogout {
 		t.Fatalf("logout page %+v", p)
 	}
 	invite, again := open("/auth/invite"), open("/auth/invite")
@@ -84,17 +85,18 @@ func TestRender(t *testing.T) {
 		t.Fatalf("invalid form page %+v", p)
 	}
 	post(t, h, "/auth/forgot", url.Values{"email": {"nobody@example.org"}}, nil, 202)
-	if p = last(); p.Kind != account.PageForgot || p.Status != 202 || p.Message == "" {
+	if p = last(); p.Kind != accounthttp.PageForgot || p.Status != 202 || p.Message == "" {
 		t.Fatalf("forgot page %+v", p)
 	}
 
-	guard := s.Require("edit", http.NotFoundHandler())
+	guard, err := web.Require("view", http.NotFoundHandler())
+	check(t, err)
 	for _, c := range []struct {
 		method string
 		ck     *http.Cookie
 		status int
 		next   string
-	}{{"GET", nil, 401, "/app/x?y=1"}, {"POST", nil, 401, "/app/home"}, {"GET", ck, 403, "/app/x?y=1"}} {
+	}{{"GET", nil, 401, "/app/x?y=1"}, {"POST", nil, 401, "/app/home"}, {"GET", ck, 200, "/app/x?y=1"}} {
 		r := httptest.NewRequest(c.method, origin+"/app/x?y=1", nil)
 		r.Header.Set("Origin", origin)
 		if c.ck != nil {
@@ -102,19 +104,46 @@ func TestRender(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		guard.ServeHTTP(w, r)
-		if p = last(); w.Code != c.status || p.Kind != account.PageError || p.Status != c.status || p.Next != c.next {
+		if c.status == 200 {
+			if w.Code != 404 {
+				t.Fatalf("%s guard with permission: %d", c.method, w.Code)
+			}
+			continue
+		}
+		if p = last(); w.Code != c.status || p.Kind != accounthttp.PageError || p.Status != c.status || p.Next != c.next {
 			t.Fatalf("%s guard: %d %+v", c.method, w.Code, p)
 		}
+	}
+	// Verify 403 when authenticated user lacks a configured action.
+	sAdmin, err := account.New(account.Config{
+		Store: st, Origin: origin, CookieName: "test", Passwords: true,
+		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
+	})
+	check(t, err)
+	adminWeb := newWeb(t, accounthttp.Config{
+		Accounts: sAdmin, ReturnPrefix: "/app", Fallback: "/app/home", AfterLogout: "/signed-out", Render: render,
+	})
+	editGuard, err := adminWeb.Require("edit", http.NotFoundHandler())
+	check(t, err)
+	r := httptest.NewRequest("GET", origin+"/app/x?y=1", nil)
+	r.AddCookie(ck)
+	ew := httptest.NewRecorder()
+	editGuard.ServeHTTP(ew, r)
+	if p = last(); ew.Code != 403 || p.Kind != accounthttp.PageError || p.Status != 403 || p.Next != "/app/x?y=1" {
+		t.Fatalf("GET edit guard: %d %+v", ew.Code, p)
 	}
 
 	if loc := post(t, h, "/auth/logout", nil, ck, 303).Header().Get("Location"); loc != "/signed-out" {
 		t.Fatalf("logout redirected to %q", loc)
 	}
 
-	cfg.Passwords, cfg.Mailer = false, nil
-	off, err := account.New(cfg)
+	off, err := account.New(account.Config{
+		Store: st, Origin: origin, CookieName: "test", Roles: map[string][]string{"member": {"view"}},
+	})
 	check(t, err)
-	h = off.Routes()
+	h = newWeb(t, accounthttp.Config{
+		Accounts: off, ReturnPrefix: "/app", Fallback: "/app/home", AfterLogout: "/signed-out", Render: render,
+	}).Routes()
 	if p = open("/auth/login"); p.Passwords || p.Recovery {
 		t.Fatalf("login page without passwords %+v", p)
 	}
@@ -122,8 +151,8 @@ func TestRender(t *testing.T) {
 }
 
 func TestReturnConfig(t *testing.T) {
-	st := memory.NewAccounts()
-	for _, c := range []account.Config{
+	s := local(t, memory.NewAccounts())
+	for _, c := range []accounthttp.Config{
 		{ReturnPrefix: "app"},
 		{ReturnPrefix: "/app/../x"},
 		{ReturnPrefix: "//evil.example"},
@@ -133,8 +162,8 @@ func TestReturnConfig(t *testing.T) {
 		{AfterLogout: "https://evil.example/"},
 		{AfterLogout: "//evil.example"},
 	} {
-		c.Store, c.Origin, c.CookieName, c.Roles = st, origin, "test", map[string][]string{"member": {}}
-		if _, err := account.New(c); err == nil {
+		c.Accounts = s
+		if _, err := accounthttp.New(c); err == nil {
 			t.Fatalf("accepted %q %q %q", c.ReturnPrefix, c.Fallback, c.AfterLogout)
 		}
 	}
@@ -142,7 +171,7 @@ func TestReturnConfig(t *testing.T) {
 
 func TestDefaultPages(t *testing.T) {
 	s := local(t, memory.NewAccounts())
-	h := s.Routes()
+	h := newWeb(t, accounthttp.Config{Accounts: s}).Routes()
 	body := func(path string) string {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", origin+path, nil))

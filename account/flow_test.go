@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/loginhttp"
 	"github.com/mr-karan/authkit/logintest"
@@ -93,7 +94,6 @@ func service(t *testing.T, st *memory.Accounts, mail account.Mailer, opts ...fun
 	}
 	s, err := account.New(cfg)
 	check(t, err)
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -107,7 +107,6 @@ func local(t *testing.T, st *memory.Accounts) *account.Service {
 		Roles:      map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -144,7 +143,8 @@ func TestLifecycle(t *testing.T) {
 	box := make(inbox, 16)
 	st := memory.NewAccounts()
 	s := service(t, st, box)
-	h := s.Routes()
+	web := newWeb(t, accounthttp.Config{Accounts: s})
+	h := web.Routes()
 	const email = "person@example.org"
 	invite := func() string {
 		check(t, s.Invite(ctx, "Alice", email, "admin"))
@@ -197,8 +197,10 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal("permissions")
 	}
 	check(t, s.SetRole(ctx, u.ID, "member"))
+	inv, err := web.InviteHandler("member")
+	check(t, err)
 	w := httptest.NewRecorder()
-	s.InviteHandler("member").ServeHTTP(w, get(replacement))
+	inv.ServeHTTP(w, get(replacement))
 	if w.Code != 403 {
 		t.Fatal("stale privileges")
 	}
@@ -211,8 +213,7 @@ func TestLifecycle(t *testing.T) {
 	if s.AcceptInvite(ctx, reset, second) != account.ErrDenied {
 		t.Fatal("wrong purpose")
 	}
-	s.RequestReset(email)
-	time.Sleep(50 * time.Millisecond)
+	check(t, s.RequestReset(ctx, email))
 	if len(box) != 0 {
 		t.Fatal("cooldown ignored")
 	}
@@ -245,12 +246,17 @@ func TestOIDCAndRoles(t *testing.T) {
 	box := make(inbox, 8)
 	st := memory.NewAccounts()
 	s := service(t, st, box)
+	web := newWeb(t, accounthttp.Config{Accounts: s})
 	i := logintest.New(t)
 	check(t, s.ProvisionOIDC(t.Context(), "admin", "admin@example.org", "admin", login.ExternalID{Issuer: i.Server.URL, Subject: "person-1"}))
 	attempts, _ := memory.NewAttempts(4)
-	c, err := login.New(t.Context(), i.Config(), attempts)
+	lcfg := i.Config()
+	lcfg.Store = attempts
+	c, err := login.New(t.Context(), lcfg)
 	check(t, err)
-	start, finish, err := loginhttp.New(c).Handlers("test", s.SignInOIDC, func(w http.ResponseWriter, r *http.Request, e error) {
+	lh, err := loginhttp.New(loginhttp.Config{Client: c})
+	check(t, err)
+	start, finish, err := lh.Handlers("test", s.SignInOIDC, func(w http.ResponseWriter, r *http.Request, e error) {
 		http.Error(w, "denied", http.StatusUnauthorized)
 	})
 	check(t, err)
@@ -276,14 +282,15 @@ func TestOIDCAndRoles(t *testing.T) {
 	}
 	u, err := s.Authenticate(get(ck))
 	check(t, err)
-	s.RequestReset("admin@example.org")
-	time.Sleep(50 * time.Millisecond)
+	check(t, s.RequestReset(t.Context(), "admin@example.org"))
 	if len(box) != 0 {
 		t.Fatal("OIDC account received a reset")
 	}
-	post(t, s.InviteHandler("member"), "/admin/invite", url.Values{"username": {"guest"}, "email": {"person@example.org"}, "role": {"admin"}}, ck, 201)
+	inv, err := web.InviteHandler("member")
+	check(t, err)
+	post(t, inv, "/admin/invite", url.Values{"username": {"guest"}, "email": {"person@example.org"}, "role": {"admin"}}, ck, 201)
 	box.read(t, "Account invitation")
-	guest, err := st.GetByUsername(t.Context(), "guest")
+	guest, err := st.Get(t.Context(), account.Lookup{Username: "guest"})
 	check(t, err)
 	if guest.Role != "member" {
 		t.Fatal("client changed grant")
@@ -311,20 +318,21 @@ func TestFailures(t *testing.T) {
 	if s.AcceptInvite(t.Context(), box.read(t, "Account invitation"), rand.Text()) != account.ErrDenied {
 		t.Fatal("failed delivery left active link")
 	}
+	sWeb := newWeb(t, accounthttp.Config{Accounts: s})
 	for _, o := range []string{"", "https://other.example"} {
 		r := httptest.NewRequest("POST", "/auth/logout", nil)
 		if o != "" {
 			r.Header.Set("Origin", o)
 		}
 		w := httptest.NewRecorder()
-		s.Routes().ServeHTTP(w, r)
+		sWeb.Routes().ServeHTTP(w, r)
 		if w.Code != 403 {
 			t.Fatal("accepted foreign logout")
 		}
 	}
 	noMail := service(t, st, nil)
 	w := httptest.NewRecorder()
-	noMail.Routes().ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
+	newWeb(t, accounthttp.Config{Accounts: noMail}).Routes().ServeHTTP(w, httptest.NewRequest("GET", "/auth/login", nil))
 	if w.Code != 404 {
 		t.Fatal("password login still enabled")
 	}
@@ -358,7 +366,7 @@ func TestExpirationAndDisable(t *testing.T) {
 	w := httptest.NewRecorder()
 	check(t, s.SignInPassword(w, get(nil), "person", password))
 	ck := w.Result().Cookies()[0]
-	s.RequestReset("person@example.org")
+	check(t, s.RequestReset(ctx, "person@example.org"))
 	raw := box.read(t, "Reset your password")
 	now = now.Add(30 * time.Minute)
 	if s.ResetPassword(ctx, raw, rand.Text()) != account.ErrDenied {
@@ -382,7 +390,7 @@ func TestFormGuards(t *testing.T) {
 	}
 	box := make(inbox, 16)
 	s := service(t, st, box)
-	h := s.Routes()
+	h := newWeb(t, accounthttp.Config{Accounts: s}).Routes()
 	post(t, h, "/auth/login", url.Values{"username": {"x", "y"}}, nil, 400)
 	post(t, h, "/auth/login?username=test", nil, nil, 400)
 	post(t, h, "/auth/login", url.Values{"password": {strings.Repeat("a", 9000)}}, nil, 400)

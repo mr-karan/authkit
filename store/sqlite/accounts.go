@@ -24,17 +24,18 @@ func beginImmediate(ctx context.Context, db *sql.DB, fn func(q sqlstore.Querier)
 		return err
 	}
 	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
-	}
 	committed := false
 	defer func() {
 		if !committed {
-			if _, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil {
+			if _, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil &&
+				!strings.Contains(rollbackErr.Error(), "no transaction is active") {
 				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 			}
 		}
 	}()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
 	if err = fn(conn); err != nil {
 		return err
 	}

@@ -18,6 +18,7 @@ const (
 )
 
 // PendingLink holds the digest of an outstanding link. The zero value means none.
+// SQL backends persist Expires at whole-second Unix precision.
 type PendingLink struct {
 	Digest  string
 	Kind    LinkKind
@@ -26,7 +27,8 @@ type PendingLink struct {
 
 // StoredUser is the complete persisted account. Keep hashes and link digests
 // out of logs, events and UI views. A pending local account has neither a
-// password hash nor an issuer.
+// password hash nor an issuer. SQL backends persist ResetAfter at whole-second
+// Unix precision.
 type StoredUser struct {
 	ID, Username, Email, Role     string
 	Disabled                      bool
@@ -56,8 +58,9 @@ type Store interface {
 	Tx(ctx context.Context, fn func(AccountTx) error) error
 }
 
-// AccountTx is valid only during the Store.Tx callback. Update replaces the
-// record by ID. PurgeLinks clears links expiring at or before now.
+// AccountTx is valid only during the Store.Tx callback. Create defaults a zero
+// Revision to 1. Update replaces the record by ID. PurgeLinks clears links
+// expiring at or before now.
 type AccountTx interface {
 	Get(ctx context.Context, by Lookup) (StoredUser, error)
 	Create(ctx context.Context, u StoredUser) error
@@ -67,7 +70,7 @@ type AccountTx interface {
 }
 
 // Session represents one browser session keyed by the SHA-256 digest of its
-// cookie value.
+// cookie value. SQL backends persist Expires at whole-second Unix precision.
 type Session struct {
 	Digest, UserID string
 	Revision       int64

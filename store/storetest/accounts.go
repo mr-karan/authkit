@@ -917,4 +917,29 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 			assertUserEqual(t, gotRev3, u1)
 		}
 	})
+
+	t.Run("default_revision", func(t *testing.T) {
+		ctx := t.Context()
+		st := open(t)
+		now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC).Truncate(time.Second)
+		u := account.StoredUser{ID: "u-defrev", Username: "defrev", Email: "defrev@example.org", PasswordHash: "h"}
+		createUser(t, ctx, st, u)
+
+		got, err := st.Get(ctx, account.Lookup{ID: u.ID})
+		check(t, err)
+		if got.Revision != 1 {
+			t.Fatalf("Create with zero Revision persisted %d, want 1", got.Revision)
+		}
+
+		ss, hasSS := st.(account.SessionStore)
+		auth, hasAuth := st.(account.SessionAuthenticator)
+		if hasSS && hasAuth {
+			check(t, ss.CreateSession(ctx, account.Session{Digest: "d-defrev", UserID: u.ID, Revision: 1, Expires: now.Add(time.Hour)}))
+			gotAuth, err := auth.AuthenticateSession(ctx, "d-defrev", now)
+			check(t, err)
+			if gotAuth.ID != u.ID || gotAuth.Revision != 1 {
+				t.Fatalf("AuthenticateSession after default revision = %+v, want ID=%s Revision=1", gotAuth, u.ID)
+			}
+		}
+	})
 }

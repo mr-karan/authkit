@@ -303,3 +303,59 @@ func TestDeleteForeignKeyKeepsSessions(t *testing.T) {
 		t.Fatalf("failed Delete destroyed active sessions: %v", err)
 	}
 }
+
+func TestBeginImmediateCancelRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		memory bool
+	}{
+		{name: "file", memory: false},
+		{name: "memory", memory: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := ":memory:?_pragma=busy_timeout(5000)"
+			if !tc.memory {
+				dsn = filepath.Join(t.TempDir(), "cancel.db") + "?_pragma=busy_timeout(5000)"
+			}
+			db, err := sql.Open("sqlite", dsn)
+			check(t, err)
+			t.Cleanup(func() { db.Close() })
+			db.SetMaxOpenConns(1)
+			for _, step := range sqlite.AccountMigrations() {
+				_, err := db.Exec(step)
+				check(t, err)
+			}
+			st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db})
+			check(t, err)
+			ctx := t.Context()
+			seed := account.StoredUser{
+				ID: "u-seed", Username: "seed", Email: "seed@example.org",
+				Role: "member", Revision: 1, PasswordHash: "h",
+			}
+			check(t, st.Tx(ctx, func(tx account.AccountTx) error {
+				return tx.Create(ctx, seed)
+			}))
+
+			for i := range 200 {
+				short, cancel := context.WithTimeout(ctx, time.Duration(1+(i%60))*time.Microsecond)
+				_ = st.Tx(short, func(tx account.AccountTx) error {
+					_, err := tx.Get(short, account.Lookup{ID: seed.ID})
+					return err
+				})
+				cancel()
+
+				var got account.StoredUser
+				if err := st.Tx(ctx, func(tx account.AccountTx) error {
+					var err error
+					got, err = tx.Get(ctx, account.Lookup{ID: seed.ID})
+					return err
+				}); err != nil {
+					t.Fatalf("iteration %d: follow-up Tx failed: %v", i, err)
+				}
+				if got.ID != seed.ID {
+					t.Fatalf("iteration %d: got user %q, want %q", i, got.ID, seed.ID)
+				}
+			}
+		})
+	}
+}

@@ -218,6 +218,7 @@ func (tx *accountTx) Create(ctx context.Context, u account.StoredUser) error {
 	if tx.done {
 		return sql.ErrTxDone
 	}
+	u.Revision = cmp.Or(u.Revision, int64(1))
 	args, err := userArgs(u)
 	if err != nil {
 		return err

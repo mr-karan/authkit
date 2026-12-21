@@ -46,7 +46,6 @@ func TestAdmitOIDC(t *testing.T) {
 		Now:        func() time.Time { return now },
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
 
 	var next account.Admission
 	var calls atomic.Int32
@@ -221,11 +220,16 @@ func TestProvisionOIDCConflicts(t *testing.T) {
 func TestAdmitOIDCCallback(t *testing.T) {
 	s := local(t, memory.NewAccounts())
 	i := logintest.New(t)
-	attempts, _ := memory.NewAttempts(4)
-	c, err := login.New(t.Context(), i.Config(), attempts)
+	attempts, err := memory.NewAttempts(4)
+	check(t, err)
+	cfg := i.Config()
+	cfg.Store = attempts
+	c, err := login.New(t.Context(), cfg)
+	check(t, err)
+	web, err := loginhttp.New(loginhttp.Config{Client: c})
 	check(t, err)
 	var failure error
-	start, finish, err := loginhttp.New(c).Handlers("test",
+	start, finish, err := web.Handlers("test",
 		s.AdmitOIDC(func(_ context.Context, id login.Identity) (account.Admission, error) {
 			email, ok := id.VerifiedEmail()
 			if !ok || !login.DomainIn(email, []string{"example.org"}) {

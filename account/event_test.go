@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/login"
 	"github.com/mr-karan/authkit/store/memory"
 )
@@ -69,8 +70,8 @@ func TestEvents(t *testing.T) {
 		Now:        func() time.Time { return now },
 	})
 	check(t, err)
-	t.Cleanup(s.Close)
-	h := s.Routes()
+	web := newWeb(t, accounthttp.Config{Accounts: s})
+	h := web.Routes()
 	password := func() string { p := rand.Text(); secrets = append(secrets, p); return p }
 	cookie := func(c *http.Cookie) *http.Cookie { secrets = append(secrets, c.Value); return c }
 
@@ -107,7 +108,7 @@ func TestEvents(t *testing.T) {
 	raw := box.read(t, "Account invitation")
 	secrets = append(secrets, raw)
 	check(t, s.AcceptInvite(ctx, raw, password()))
-	s.RequestReset("person@example.org")
+	check(t, s.RequestReset(ctx, "person@example.org"))
 	raw = box.read(t, "Reset your password")
 	secrets = append(secrets, raw)
 	check(t, s.ResetPassword(ctx, raw, password()))

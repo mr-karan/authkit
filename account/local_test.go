@@ -12,8 +12,17 @@ import (
 	"time"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/accounthttp"
 	"github.com/mr-karan/authkit/store/memory"
 )
+
+func newWeb(t *testing.T, cfg accounthttp.Config) *accounthttp.Web {
+	t.Helper()
+	w, err := accounthttp.New(cfg)
+	check(t, err)
+	t.Cleanup(func() { check(t, w.Close()) })
+	return w
+}
 
 func signIn(t *testing.T, h http.Handler, username, password string, status int) *http.Cookie {
 	t.Helper()
@@ -31,7 +40,7 @@ func TestPasswordsWithoutMail(t *testing.T) {
 	ctx := t.Context()
 	st := memory.NewAccounts()
 	s := local(t, st)
-	h := s.Routes()
+	h := newWeb(t, accounthttp.Config{Accounts: s}).Routes()
 	first, second := rand.Text(), rand.Text()
 
 	id, err := s.CreateLocal(ctx, " Alice ", "Alice@Example.org", "admin", first)
@@ -122,10 +131,11 @@ func TestPasswordsSwitch(t *testing.T) {
 	password := rand.Text()
 	_, err := on.CreateLocal(ctx, "alice", "alice@example.org", "member", password)
 	check(t, err)
-	ck := signIn(t, on.Routes(), "alice", password, 303)
+	ck := signIn(t, newWeb(t, accounthttp.Config{Accounts: on}).Routes(), "alice", password, 303)
 
 	off, err := account.New(account.Config{Store: st, Origin: origin, CookieName: "test", Roles: roles})
 	check(t, err)
+	offRoutes := newWeb(t, accounthttp.Config{Accounts: off}).Routes()
 	if _, err := off.Authenticate(get(ck)); err != account.ErrDenied {
 		t.Fatal("local session accepted with passwords off")
 	}
@@ -136,7 +146,7 @@ func TestPasswordsSwitch(t *testing.T) {
 		r := httptest.NewRequest("POST", origin+path, strings.NewReader("username=alice"))
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		off.Routes().ServeHTTP(w, r)
+		offRoutes.ServeHTTP(w, r)
 		if w.Code != 404 {
 			t.Fatalf("%s served with passwords off: %d", path, w.Code)
 		}

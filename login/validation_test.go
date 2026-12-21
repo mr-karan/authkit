@@ -2,6 +2,7 @@ package login
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -30,6 +31,32 @@ func TestDomainIn(t *testing.T) {
 	}
 	if !DomainIn("A@EXAMPLE.org", []string{" example.org "}) || DomainIn("a@example.org", nil) {
 		t.Fatal("domain match")
+	}
+}
+
+func TestEndpoint(t *testing.T) {
+	for _, host := range []string{
+		"例.example", "%C3%A9.example", "id.example:0", "id.example:01",
+		"id.example:65536", "id.example:999999999999999999999",
+		"id.example:+80", "id.example:abc", "[::1]:0443",
+	} {
+		if _, ok := endpoint("https://"+host+"/login", false); ok {
+			t.Errorf("accepted host %q", host)
+		}
+	}
+	for _, host := range []string{"id.example", "id.example:1", "id.example:65535", "[::1]:443"} {
+		if _, ok := endpoint("https://"+host+"/login", false); !ok {
+			t.Errorf("rejected host %q", host)
+		}
+	}
+}
+
+func TestMissingStore(t *testing.T) {
+	c, err := New(t.Context(), Config{})
+	var f *Failure
+	if c != nil || !errors.Is(err, ErrMisconfigured) || !errors.As(err, &f) ||
+		f.Stage != StageConfig || f.Reason != ReasonInvalidConfig || f.Field != "Store" {
+		t.Fatalf("missing store returned (%v, %v)", c, err)
 	}
 }
 
@@ -77,12 +104,12 @@ func TestConfiguration(t *testing.T) {
 	}
 
 	for _, bad := range []time.Duration{-time.Second, 29 * time.Second, time.Hour + time.Second} {
-		if _, err := New(t.Context(), Config{CookiePrefix: "x", Providers: []Provider{good}, AttemptLifetime: bad}, noopStore{}); err == nil {
+		if _, err := New(t.Context(), Config{Store: noopStore{}, CookiePrefix: "x", Providers: []Provider{good}, AttemptLifetime: bad}); err == nil {
 			t.Fatalf("accepted AttemptLifetime %v", bad)
 		}
 	}
 	for _, bad := range []int{-1, 33} {
-		if _, err := New(t.Context(), Config{CookiePrefix: "x", Providers: []Provider{good}, MaxPending: bad}, noopStore{}); err == nil {
+		if _, err := New(t.Context(), Config{Store: noopStore{}, CookiePrefix: "x", Providers: []Provider{good}, MaxPending: bad}); err == nil {
 			t.Fatalf("accepted MaxPending %d", bad)
 		}
 	}

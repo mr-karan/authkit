@@ -3,6 +3,9 @@
 package logintest
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -34,8 +37,7 @@ type Issuer struct {
 	Server    *httptest.Server
 	Provider  login.Provider
 	mu        sync.Mutex
-	key       *rsa.PrivateKey
-	kid       string
+	key       jose.JSONWebKey
 	codes     map[string]grant
 	userInfo  map[string]any
 	exchanges atomic.Int64
@@ -45,8 +47,7 @@ type Issuer struct {
 // automatically during test cleanup.
 func New(t testing.TB) *Issuer {
 	t.Helper()
-	i := &Issuer{codes: make(map[string]grant)}
-	i.Rotate(t)
+	i := &Issuer{codes: make(map[string]grant), key: signingKey(t, oidc.RS256)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", i.discovery)
 	mux.HandleFunc("POST /token", i.exchange)
@@ -68,21 +69,51 @@ func New(t testing.TB) *Issuer {
 }
 
 // Config constructs a single-provider configuration using the TLS test transport.
+// Set Store before calling login.New.
 func (i *Issuer) Config() login.Config {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	return login.Config{CookiePrefix: "test", Providers: []login.Provider{i.Provider}, Transport: i.Server.Client().Transport}
 }
 
-// Rotate replaces the public and private signing key pair.
+// SetAlgorithm generates a fresh signing key and configures Provider to
+// accept alg. Call it before creating the client. The default is RS256.
+func (i *Issuer) SetAlgorithm(t testing.TB, alg string) {
+	t.Helper()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.key = signingKey(t, alg)
+	i.Provider.SigningAlgorithms = []string{alg}
+}
+
+// Rotate replaces the signing key without changing the algorithm.
 func (i *Issuer) Rotate(t testing.TB) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.key = signingKey(t, i.key.Algorithm)
+}
+
+func signingKey(t testing.TB, alg string) jose.JSONWebKey {
+	t.Helper()
+	key := jose.JSONWebKey{KeyID: rand.Text(), Algorithm: alg, Use: "sig"}
+	var err error
+	switch alg {
+	case oidc.RS256, oidc.PS256:
+		key.Key, err = rsa.GenerateKey(rand.Reader, 2048)
+	case oidc.ES256:
+		key.Key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	case oidc.ES384:
+		key.Key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	case oidc.EdDSA:
+		_, key.Key, err = ed25519.GenerateKey(rand.Reader)
+	default:
+		t.Fatalf("unsupported signing algorithm %q", alg)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.key = key
-	i.kid = rand.Text()
+	return key
 }
 
 // SetUserInfo sets the claims served by the optional UserInfo endpoint.
@@ -138,6 +169,9 @@ func respond(w http.ResponseWriter, v any) {
 }
 
 func (i *Issuer) discovery(w http.ResponseWriter, _ *http.Request) {
+	i.mu.Lock()
+	alg := i.key.Algorithm
+	i.mu.Unlock()
 	base := i.Server.URL
 	respond(w, map[string]any{
 		"issuer":                                base,
@@ -145,15 +179,16 @@ func (i *Issuer) discovery(w http.ResponseWriter, _ *http.Request) {
 		"token_endpoint":                        base + "/token",
 		"jwks_uri":                              base + "/keys",
 		"userinfo_endpoint":                     base + "/userinfo",
-		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"id_token_signing_alg_values_supported": []string{alg},
 		"authorization_response_iss_parameter_supported": true,
 	})
 }
 
 func (i *Issuer) keys(w http.ResponseWriter, _ *http.Request) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
-	respond(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &i.key.PublicKey, KeyID: i.kid, Algorithm: "RS256", Use: "sig"}}})
+	public := i.key.Public()
+	i.mu.Unlock()
+	respond(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}})
 }
 
 func (i *Issuer) info(w http.ResponseWriter, _ *http.Request) {
@@ -168,7 +203,7 @@ func (i *Issuer) exchange(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
 	g, ok := i.codes[code]
 	delete(i.codes, code)
-	key, kid := i.key, i.kid
+	key := i.key
 	i.mu.Unlock()
 	client, _, basic := r.BasicAuth()
 	if !basic {
@@ -189,6 +224,6 @@ func (i *Issuer) exchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid fixture", 500)
 		return
 	}
-	signed := oidctest.SignIDToken(key, kid, oidc.RS256, string(raw))
+	signed := oidctest.SignIDToken(key.Key, key.KeyID, key.Algorithm, string(raw))
 	respond(w, map[string]any{"access_token": rand.Text(), "token_type": "Bearer", "id_token": signed})
 }

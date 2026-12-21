@@ -25,12 +25,14 @@ import (
 // Config is read once by New. Transport can supply custom TLS roots. It must
 // be safe for concurrent use. Timeout defaults to ten seconds per provider flow.
 // Set LazyDiscovery to allow New to succeed while an issuer is temporarily
-// unreachable; discovery then runs on demand during Begin or Finish.
+// unreachable. Begin and Finish then share one discovery request per provider.
+// Canceling a caller stops its wait while discovery continues until Timeout.
 //
 // CookiePrefix reserves only __Host-<CookiePrefix>-oidc-* cookies (and
 // dev-<CookiePrefix>-oidc-* when AllowLoopbackHTTP is enabled). Applications
 // may safely use __Host-<CookiePrefix>-session for their own session cookie.
 type Config struct {
+	Store             AttemptStore // required, shared by all providers
 	CookiePrefix      string
 	Providers         []Provider
 	Transport         http.RoundTripper
@@ -66,6 +68,7 @@ func ClientSecretPost(secret string) Auth { return Auth{"client_secret_post", se
 
 // Provider describes one trusted registration. Issuer and CallbackURL are exact
 // URLs. LocalCallbackPath is only needed if a proxy rewrites the callback path.
+// SigningAlgorithms defaults to RS256. It also accepts ES256, ES384, PS256 and EdDSA.
 type Provider struct {
 	Key, Issuer, ClientID               string
 	Auth                                Auth
@@ -111,6 +114,16 @@ func endpoint(raw string, dev bool) (*url.URL, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "#\\") {
 		return nil, false
+	}
+	for _, r := range u.Hostname() {
+		if r < 33 || r > 126 {
+			return nil, false
+		}
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil || port[0] == '0' {
+			return nil, false
+		}
 	}
 	local := dev && u.Scheme == "http" && slices.Contains([]string{"localhost", "127.0.0.1", "::1"}, u.Hostname())
 	return u, u.Scheme == "https" || local
@@ -194,7 +207,9 @@ func (p *provider) validate(dev bool) string {
 		p.SigningAlgorithms = []string{oidc.RS256}
 	}
 	for _, alg := range p.SigningAlgorithms {
-		if alg != oidc.RS256 && alg != oidc.ES256 {
+		switch alg {
+		case oidc.RS256, oidc.ES256, oidc.ES384, oidc.PS256, oidc.EdDSA:
+		default:
 			return "SigningAlgorithms"
 		}
 	}
@@ -225,15 +240,15 @@ func reservedUserInfoClaim(name string) bool {
 }
 
 func invalid(key, field string) *Failure {
-	return &Failure{Kind: Misconfigured, Stage: "config", Reason: "invalid_config", Provider: key, Field: field}
+	return &Failure{Kind: Misconfigured, Stage: StageConfig, Reason: ReasonInvalidConfig, Provider: key, Field: field}
 }
 
 // New validates every registration before discovering providers. Unless
 // Config.LazyDiscovery is set, it discovers every provider eagerly and returns
 // no partial client if discovery fails. Reconstruct the client to reload config.
-func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
-	if store == nil {
-		return nil, invalid("", "AttemptStore")
+func New(ctx context.Context, cfg Config) (*Client, error) {
+	if cfg.Store == nil {
+		return nil, invalid("", "Store")
 	}
 	if !label.MatchString(cfg.CookiePrefix) {
 		return nil, invalid("", "CookiePrefix")
@@ -262,7 +277,7 @@ func New(ctx context.Context, cfg Config, store AttemptStore) (*Client, error) {
 	}
 	c := &Client{
 		prefix:          "__Host-" + cfg.CookiePrefix + "-oidc-",
-		store:           store,
+		store:           cfg.Store,
 		providers:       make(map[string]*provider),
 		clock:           clock,
 		attemptLifetime: cfg.AttemptLifetime,
@@ -313,42 +328,39 @@ func (p *provider) ready(ctx context.Context) (*discoveredState, error) {
 		p.discoverMu.Unlock()
 		return s, nil
 	}
-	if in := p.inflight; in != nil {
-		p.discoverMu.Unlock()
-		select {
-		case <-in.done:
-			return in.state, in.err
-		case <-ctx.Done():
-			return nil, p.fail(Unavailable, "discovery", "timeout")
-		}
+	in := p.inflight
+	if in == nil {
+		in = &discoveryAttempt{done: make(chan struct{})}
+		p.inflight = in
+		// The provider timeout bounds discovery even if every caller leaves.
+		go p.runDiscovery(context.WithoutCancel(ctx), in)
 	}
-	in := &discoveryAttempt{done: make(chan struct{})}
-	p.inflight = in
 	p.discoverMu.Unlock()
 
-	finished := false
+	select {
+	case <-in.done:
+		return in.state, in.err
+	case <-ctx.Done():
+		f := p.fail(Unavailable, StageDiscovery, ReasonTimeout)
+		f.cause = ctx.Err()
+		return nil, f
+	}
+}
+
+func (p *provider) runDiscovery(ctx context.Context, in *discoveryAttempt) {
 	defer func() {
-		if !finished {
-			p.discoverMu.Lock()
-			in.err = p.fail(Unavailable, "discovery", "provider_unavailable")
-			p.inflight = nil
-			close(in.done)
-			p.discoverMu.Unlock()
+		if recover() != nil {
+			in.err = p.fail(Unavailable, StageDiscovery, ReasonProviderUnavailable)
 		}
+		p.discoverMu.Lock()
+		if in.err == nil {
+			p.state.Store(in.state)
+		}
+		p.inflight = nil
+		close(in.done)
+		p.discoverMu.Unlock()
 	}()
-
-	s, err := p.discover(ctx)
-
-	p.discoverMu.Lock()
-	if err == nil {
-		p.state.Store(s)
-	}
-	in.state, in.err = s, err
-	p.inflight = nil
-	close(in.done)
-	finished = true
-	p.discoverMu.Unlock()
-	return s, err
+	in.state, in.err = p.discover(ctx)
 }
 
 func (p *provider) discover(ctx context.Context) (*discoveredState, error) {
@@ -359,9 +371,9 @@ func (p *provider) discover(ctx context.Context) (*discoveredState, error) {
 	if err != nil {
 		var mismatch *oidc.IssuerMismatchError
 		if errors.As(err, &mismatch) {
-			return nil, p.fail(Misconfigured, "discovery", "wrong_discovery_issuer")
+			return nil, p.fail(Misconfigured, StageDiscovery, ReasonWrongDiscoveryIssuer)
 		}
-		return nil, p.requestFailure(ctx, "discovery", call, err)
+		return nil, p.requestFailure(ctx, StageDiscovery, call, err)
 	}
 	var meta struct {
 		Keys          string   `json:"jwks_uri"`

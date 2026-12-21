@@ -12,41 +12,30 @@ import (
 	"github.com/mr-karan/authkit/ratelimit"
 )
 
+// Config connects a login client to HTTP handlers. If Limiter is set, it
+// permits up to Limit starts per Window. A limiter error blocks the start.
+// With a nil Limiter, New ignores Limit, Window and ClientKey.
+type Config struct {
+	Client  *login.Client
+	Limiter ratelimit.Limiter
+	Limit   int
+	Window  time.Duration
+	// ClientKey selects a rate limit key suffix. A nil function or empty
+	// result shares the "oidc:start" key across clients and providers.
+	ClientKey func(*http.Request) string
+}
+
 // Web handles the temporary sign-in cookie, never an application session.
 type Web struct {
-	client  *login.Client
-	clock   func() time.Time
-	starts  *bucket
-	limiter ratelimit.Limiter
-	limit   int
-	window  time.Duration
+	cfg Config
 }
 
-// New wraps a successfully constructed client.
-func New(client *login.Client) *Web { return &Web{client: client, clock: time.Now} }
-
-func (web *Web) now() time.Time {
-	if web.clock != nil {
-		return web.clock()
+// New requires a client and, when a limiter is set, a positive limit and window.
+func New(cfg Config) (*Web, error) {
+	if cfg.Client == nil || cfg.Limiter != nil && (cfg.Limit < 1 || cfg.Window <= 0) {
+		return nil, &login.Failure{Kind: login.Misconfigured, Stage: login.StageHandlers, Reason: login.ReasonInvalidConfig}
 	}
-	return time.Now()
-}
-
-// WithClock returns a copy of web using now for start rate limiting.
-// Nil resets to time.Now.
-func (web *Web) WithClock(now func() time.Time) *Web {
-	if now == nil {
-		now = time.Now
-	}
-	cp := *web
-	cp.clock = now
-	if web.starts != nil {
-		web.starts.mu.Lock()
-		rate, burst, tokens := web.starts.rate, web.starts.burst, web.starts.tokens
-		web.starts.mu.Unlock()
-		cp.starts = &bucket{rate: rate, burst: burst, tokens: tokens, last: now()}
-	}
-	return &cp
+	return &Web{cfg: cfg}, nil
 }
 
 func request(r *http.Request) login.Request {
@@ -54,21 +43,25 @@ func request(r *http.Request) login.Request {
 }
 
 func (web *Web) checkStart(r *http.Request, key string) (time.Duration, error) {
-	if web.limiter != nil {
-		allowed, retry, err := web.limiter.Allow(r.Context(), "oidc:start", web.limit, web.window)
-		if err != nil {
-			return 0, &login.Failure{Kind: login.Unavailable, Stage: "start", Reason: "rate_limit_unavailable", Provider: key}
-		}
-		if !allowed {
-			if retry <= 0 {
-				retry = web.window
-			}
-			return retry, &login.Failure{Kind: login.Limited, Stage: "start", Reason: "rate_limited", Provider: key}
-		}
+	cfg := web.cfg
+	if cfg.Limiter == nil {
 		return 0, nil
 	}
-	if web.starts != nil && !web.starts.take(web.now()) {
-		return time.Duration(math.Ceil(1/web.starts.rate)) * time.Second, &login.Failure{Kind: login.Limited, Stage: "start", Reason: "rate_limited", Provider: key}
+	bucket := "oidc:start"
+	if cfg.ClientKey != nil {
+		if suffix := cfg.ClientKey(r); suffix != "" {
+			bucket += ":" + suffix
+		}
+	}
+	allowed, retry, err := cfg.Limiter.Allow(r.Context(), bucket, cfg.Limit, cfg.Window)
+	if err != nil {
+		return 0, &login.Failure{Kind: login.Unavailable, Stage: login.StageStart, Reason: login.ReasonRateLimitUnavailable, Provider: key}
+	}
+	if !allowed {
+		if retry <= 0 {
+			retry = cfg.Window
+		}
+		return retry, &login.Failure{Kind: login.Limited, Stage: login.StageStart, Reason: login.ReasonRateLimited, Provider: key}
 	}
 	return 0, nil
 }
@@ -79,20 +72,19 @@ func retryHeader(d time.Duration) string {
 }
 
 // Begin reads ?next=, sets a short-lived cookie and redirects to the provider.
-// If it returns an error the response is untouched. See WithStartLimit and
-// WithRateLimiter.
+// If it returns an error the response is untouched.
 func (web *Web) Begin(w http.ResponseWriter, r *http.Request, key string) error {
 	_, err := web.begin(w, r, key)
 	return err
 }
 
 func (web *Web) begin(w http.ResponseWriter, r *http.Request, key string) (time.Duration, error) {
-	if web.client.HasProvider(key) {
+	if web.cfg.Client.HasProvider(key) {
 		if retry, err := web.checkStart(r, key); err != nil {
 			return retry, err
 		}
 	}
-	start, err := web.client.Begin(r.Context(), key, request(r))
+	start, err := web.cfg.Client.Begin(r.Context(), key, request(r))
 	if err != nil {
 		return 0, err
 	}
@@ -108,7 +100,7 @@ func (web *Web) begin(w http.ResponseWriter, r *http.Request, key string) (time.
 func (web *Web) Finish(w http.ResponseWriter, r *http.Request, key string) (login.Result, error) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	result, clear, err := web.client.Finish(r.Context(), key, request(r))
+	result, clear, err := web.cfg.Client.Finish(r.Context(), key, request(r))
 	if clear != nil {
 		http.SetCookie(w, clear)
 	}
@@ -124,14 +116,15 @@ type Failed func(http.ResponseWriter, *http.Request, error)
 
 // Handlers binds a configured provider to a pair of GET handlers. The callback
 // redirects to the validated return path only after SignIn succeeds.
+// A rate-limited start sets Retry-After before calling failed.
 func (web *Web) Handlers(key string, signIn SignIn, failed Failed) (start, callback http.HandlerFunc, err error) {
-	if !web.client.HasProvider(key) || signIn == nil || failed == nil {
-		return nil, nil, &login.Failure{Kind: login.Misconfigured, Stage: "handlers", Reason: "invalid_config"}
+	if !web.cfg.Client.HasProvider(key) || signIn == nil || failed == nil {
+		return nil, nil, &login.Failure{Kind: login.Misconfigured, Stage: login.StageHandlers, Reason: login.ReasonInvalidConfig}
 	}
 	start = func(w http.ResponseWriter, r *http.Request) {
 		if retry, err := web.begin(w, r, key); err != nil {
 			var f *login.Failure
-			if errors.As(err, &f) && f.Reason == "rate_limited" {
+			if errors.As(err, &f) && f.Reason == login.ReasonRateLimited {
 				w.Header().Set("Retry-After", retryHeader(retry))
 			}
 			failed(w, r, err)

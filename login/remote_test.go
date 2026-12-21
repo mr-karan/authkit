@@ -25,14 +25,14 @@ func TestRemoteFailures(t *testing.T) {
 		path   string
 		code   int
 		kind   login.Kind
-		reason string
+		reason login.Reason
 	}{
-		{"/.well-known/openid-configuration", 503, login.Unavailable, "provider_unavailable"},
-		{"/keys", 503, login.Unavailable, "keys_unavailable"},
-		{"/token", 400, login.Denied, "provider_rejected"},
-		{"/token", 502, login.Unavailable, "provider_unavailable"},
-		{"/userinfo", 401, login.Denied, "invalid_response"},
-		{"/userinfo", 503, login.Unavailable, "provider_unavailable"},
+		{"/.well-known/openid-configuration", 503, login.Unavailable, login.ReasonProviderUnavailable},
+		{"/keys", 503, login.Unavailable, login.ReasonKeysUnavailable},
+		{"/token", 400, login.Denied, login.ReasonProviderRejected},
+		{"/token", 502, login.Unavailable, login.ReasonProviderUnavailable},
+		{"/userinfo", 401, login.Denied, login.ReasonInvalidResponse},
+		{"/userinfo", 503, login.Unavailable, login.ReasonProviderUnavailable},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			cfg := i.Config()
@@ -46,14 +46,14 @@ func TestRemoteFailures(t *testing.T) {
 				}
 				return base.RoundTrip(r)
 			})
-			m, _ := memory.NewAttempts(2)
-			c, err := login.New(t.Context(), cfg, m)
+			cfg.Store, _ = memory.NewAttempts(2)
+			c, err := login.New(t.Context(), cfg)
 			if err == nil {
 				_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
 			}
 			failure(t, err, tc.kind, tc.reason)
 			var f *login.Failure
-			if !errors.As(err, &f) || f.HTTPStatus != tc.code || f.OAuthCode != "" || strings.Contains(err.Error(), "private") {
+			if !errors.As(err, &f) || f.HTTPStatus != tc.code || f.OAuthCode != "" || errors.Unwrap(err) != nil || strings.Contains(err.Error(), "private") {
 				t.Fatal("wrong failure metadata")
 			}
 		})
@@ -75,7 +75,7 @@ func TestBadSignature(t *testing.T) {
 	client := i.Provider.ClientID
 	for _, claims := range []map[string]any{nil, {"aud": []string{client, "unknown"}, "azp": client}} {
 		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, claims))
-		failure(t, err, login.Denied, "bad_signature")
+		failure(t, err, login.Denied, login.ReasonBadSignature)
 		var f *login.Failure
 		if errors.As(err, &f) && f.Audiences != nil {
 			t.Fatalf("got audiences %q, want none", f.Audiences)
@@ -91,27 +91,65 @@ func TestTimeout(t *testing.T) {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
-	m, _ := memory.NewAttempts(1)
-	_, err := login.New(context.Background(), cfg, m)
-	failure(t, err, login.Unavailable, "timeout")
+	cfg.Store, _ = memory.NewAttempts(1)
+	_, err := login.New(context.Background(), cfg)
+	failure(t, err, login.Unavailable, login.ReasonTimeout)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("discovery timeout lost its deadline")
+	}
+}
+
+func TestRemoteDeadline(t *testing.T) {
+	i := logintest.New(t)
+	for path, stage := range map[string]login.Stage{
+		"/.well-known/openid-configuration": login.StageDiscovery,
+		"/token":                            login.StageExchange,
+		"/keys":                             login.StageVerify,
+		"/userinfo":                         login.StageUserInfo,
+	} {
+		t.Run(string(stage), func(t *testing.T) {
+			cfg := i.Config()
+			cfg.Providers[0].UserInfo = login.WhenEmailMissing
+			cfg.Store, _ = memory.NewAttempts(1)
+			base := cfg.Transport
+			cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != path {
+					return base.RoundTrip(r)
+				}
+				if r.Body != nil {
+					r.Body.Close()
+				}
+				return nil, errors.Join(errors.New("private"), context.DeadlineExceeded)
+			})
+			c, err := login.New(t.Context(), cfg)
+			if err == nil {
+				_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
+			}
+			var f *login.Failure
+			if !errors.As(err, &f) || f.Stage != stage || f.Reason != login.ReasonTimeout ||
+				!errors.Is(err, login.ErrUnavailable) || errors.Unwrap(err) != context.DeadlineExceeded {
+				t.Fatalf("got %v, want unavailable with deadline at %s", err, stage)
+			}
+		})
+	}
 }
 
 func TestChangedRegistration(t *testing.T) {
 	i := logintest.New(t)
 	cfg := i.Config()
-	m, _ := memory.NewAttempts(1)
-	a, err := login.New(t.Context(), cfg, m)
+	cfg.Store, _ = memory.NewAttempts(1)
+	a, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := begin(t, a, i, nil)
 	cfg.Providers[0].ClientID = "another"
-	b, err := login.New(t.Context(), cfg, m)
+	b, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = b.Finish(t.Context(), "test", r)
-	failure(t, err, login.Denied, "config_changed")
+	failure(t, err, login.Denied, login.ReasonConfigChanged)
 	if i.Exchanges() != 0 {
 		t.Fatal("exchanged despite registration change")
 	}
@@ -144,8 +182,8 @@ func TestUserInfoClaimsRequiresEndpoint(t *testing.T) {
 		resp.Body = io.NopCloser(bytes.NewReader(out))
 		return resp, nil
 	})
-	m, _ := memory.NewAttempts(1)
-	_, err := login.New(t.Context(), cfg, m)
+	cfg.Store, _ = memory.NewAttempts(1)
+	_, err := login.New(t.Context(), cfg)
 	var f *login.Failure
 	if !errors.As(err, &f) || f.Kind != login.Misconfigured || f.Field != "UserInfoEndpoint" {
 		t.Fatalf("got %v, want Misconfigured UserInfoEndpoint", err)
@@ -186,7 +224,8 @@ func TestLazyDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := login.New(t.Context(), cfg, store)
+	cfg.Store = store
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("LazyDiscovery New failed while IdP down: %v", err)
 	}
@@ -196,7 +235,7 @@ func TestLazyDiscovery(t *testing.T) {
 
 	_, err = c.Begin(t.Context(), "test", login.Request{Method: http.MethodGet})
 	var f *login.Failure
-	if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Stage != "discovery" || f.Reason != "provider_unavailable" {
+	if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Stage != login.StageDiscovery || f.Reason != login.ReasonProviderUnavailable {
 		t.Fatalf("Begin while down = %v, want Unavailable discovery provider_unavailable", err)
 	}
 	if discoveries.Load() != 1 {
@@ -245,12 +284,90 @@ func TestLazyDiscovery(t *testing.T) {
 	}
 }
 
+// Cancel the initiating caller when the second caller starts waiting.
+type waiterContext struct {
+	context.Context
+	cancelFirst context.CancelFunc
+}
+
+func (w waiterContext) Done() <-chan struct{} {
+	w.cancelFirst()
+	return w.Context.Done()
+}
+
+func TestLazyDiscoveryCallerCancellation(t *testing.T) {
+	cfg := logintest.New(t).Config()
+	cfg.LazyDiscovery = true
+	base := cfg.Transport
+	var requests atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if requests.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return base.RoundTrip(r)
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	})
+	c := newClient(t, cfg)
+	req := login.Request{Method: http.MethodGet}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.Begin(ctx, "test", req)
+		first <- err
+		close(release)
+	}()
+	<-started
+	start, err := c.Begin(waiterContext{t.Context(), cancel}, "test", req)
+	if err != nil || start.Cookie == nil || start.URL == "" {
+		t.Fatalf("second caller failed: %v", err)
+	}
+	err = <-first
+	if !errors.Is(err, login.ErrUnavailable) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("first caller got %v, want unavailable and canceled", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("discovery requests = %d, want 1", got)
+	}
+}
+
+func TestLazyDiscoveryRetryAfterPanic(t *testing.T) {
+	cfg := logintest.New(t).Config()
+	cfg.LazyDiscovery = true
+	base := cfg.Transport
+	var calls atomic.Int32
+	cfg.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			panic("private transport error")
+		}
+		return base.RoundTrip(r)
+	})
+	c := newClient(t, cfg)
+	req := login.Request{Method: http.MethodGet}
+	_, err := c.Begin(t.Context(), "test", req)
+	failure(t, err, login.Unavailable, login.ReasonProviderUnavailable)
+	if strings.Contains(err.Error(), "private") || errors.Unwrap(err) != nil {
+		t.Fatal("leaked transport panic")
+	}
+	if _, err := c.Begin(t.Context(), "test", req); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+}
+
 func TestLazyDiscoveryCrossReplicaFinish(t *testing.T) {
 	i := logintest.New(t)
 	store, _ := memory.NewAttempts(4)
 
 	// Replica A discovers eagerly and begins a login.
-	a, err := login.New(t.Context(), i.Config(), store)
+	cfg := i.Config()
+	cfg.Store = store
+	a, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +389,8 @@ func TestLazyDiscoveryCrossReplicaFinish(t *testing.T) {
 		}
 		return base.RoundTrip(req)
 	})
-	b, err := login.New(t.Context(), cfgB, store)
+	cfgB.Store = store
+	b, err := login.New(t.Context(), cfgB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +398,7 @@ func TestLazyDiscoveryCrossReplicaFinish(t *testing.T) {
 	// While down, Finish reports Unavailable without consuming the attempt.
 	_, clear, err := b.Finish(t.Context(), "test", r)
 	var f *login.Failure
-	if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Stage != "discovery" || clear != nil {
+	if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Stage != login.StageDiscovery || clear != nil {
 		t.Fatalf("Finish while down = (%v, clear=%v), want Unavailable discovery without clear", err, clear)
 	}
 
@@ -296,8 +414,8 @@ func TestLazyDiscoveryValidatesStaticConfig(t *testing.T) {
 	cfg := i.Config()
 	cfg.LazyDiscovery = true
 	cfg.Providers[0].CallbackURL = "http://insecure.example/callback"
-	m, _ := memory.NewAttempts(1)
-	_, err := login.New(t.Context(), cfg, m)
+	cfg.Store, _ = memory.NewAttempts(1)
+	_, err := login.New(t.Context(), cfg)
 	var f *login.Failure
 	if !errors.As(err, &f) || f.Kind != login.Misconfigured || f.Field != "CallbackURL" {
 		t.Fatalf("got %v, want Misconfigured CallbackURL", err)

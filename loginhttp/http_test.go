@@ -16,18 +16,28 @@ import (
 	"github.com/mr-karan/authkit/store/memory"
 )
 
+func newWeb(t *testing.T, cfg loginhttp.Config) *loginhttp.Web {
+	t.Helper()
+	web, err := loginhttp.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return web
+}
+
 func TestHandlers(t *testing.T) {
 	i := logintest.New(t)
 	i.Provider.CallbackURL = "https://app.example/auth/return"
 	i.Provider.LocalCallbackPath = "/return"
 	i.Provider.ReturnPrefix = "/reports"
 	i.Provider.Fallback = "/reports"
-	store, _ := memory.NewAttempts(8)
-	c, err := login.New(t.Context(), i.Config(), store)
+	cfg := i.Config()
+	cfg.Store, _ = memory.NewAttempts(8)
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	web := loginhttp.New(c)
+	web := newWeb(t, loginhttp.Config{Client: c})
 	var admits, failures int
 	admit := func(w http.ResponseWriter, r *http.Request, id login.Identity) error {
 		admits++
@@ -99,14 +109,15 @@ func TestHandlers(t *testing.T) {
 
 func TestCustomHandler(t *testing.T) {
 	i := logintest.New(t)
-	store, _ := memory.NewAttempts(1)
-	c, err := login.New(t.Context(), i.Config(), store)
+	cfg := i.Config()
+	cfg.Store, _ = memory.NewAttempts(1)
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/start?next=//other.example", nil)
-	web := loginhttp.New(c)
+	web := newWeb(t, loginhttp.Config{Client: c})
 	if err = web.Begin(w, req, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +146,9 @@ func TestTwoClients(t *testing.T) {
 	var count atomic.Int32
 	var request *http.Request
 	for n := range 2 {
-		c, err := login.New(t.Context(), i.Config(), store)
+		cfg := i.Config()
+		cfg.Store = store
+		c, err := login.New(t.Context(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +159,7 @@ func TestTwoClients(t *testing.T) {
 		deny := func(w http.ResponseWriter, _ *http.Request, _ error) {
 			w.WriteHeader(http.StatusForbidden)
 		}
-		start, finish, err := loginhttp.New(c).Handlers("test", admit, deny)
+		start, finish, err := newWeb(t, loginhttp.Config{Client: c}).Handlers("test", admit, deny)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,13 +209,13 @@ func TestLazyDiscoveryHandlers(t *testing.T) {
 		}
 		return base.RoundTrip(r)
 	})
-	store, _ := memory.NewAttempts(4)
-	c, err := login.New(t.Context(), cfg, store)
+	cfg.Store, _ = memory.NewAttempts(4)
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var lastErr error
-	start, callback, err := loginhttp.New(c).Handlers(
+	start, callback, err := newWeb(t, loginhttp.Config{Client: c}).Handlers(
 		"test",
 		func(http.ResponseWriter, *http.Request, login.Identity) error { return nil },
 		func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -217,7 +230,7 @@ func TestLazyDiscoveryHandlers(t *testing.T) {
 	w := httptest.NewRecorder()
 	start(w, httptest.NewRequest(http.MethodGet, "/login", nil))
 	var f *login.Failure
-	if w.Code != http.StatusServiceUnavailable || !errors.As(lastErr, &f) || f.Kind != login.Unavailable || f.Stage != "discovery" {
+	if w.Code != http.StatusServiceUnavailable || !errors.As(lastErr, &f) || f.Kind != login.Unavailable || f.Stage != login.StageDiscovery {
 		t.Fatalf("while down: code=%d err=%v", w.Code, lastErr)
 	}
 

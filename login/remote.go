@@ -40,6 +40,9 @@ func (fetchError) Error() string { return "provider fetch failed" }
 
 func (c *call) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := c.base.RoundTrip(req)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, context.DeadlineExceeded
+	}
 	if err != nil {
 		return nil, fetchError{}
 	}
@@ -52,6 +55,9 @@ func (c *call) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	const limit = 1 << 20
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, context.DeadlineExceeded
+	}
 	if err != nil || len(b) > limit {
 		return nil, fetchError{resp.StatusCode}
 	}
@@ -67,20 +73,34 @@ func (c *call) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func (p *provider) requestFailure(ctx context.Context, stage string, c *call, err error) *Failure {
+func timeoutCause(ctx context.Context, errs ...error) error {
+	if cause := ctx.Err(); cause != nil {
+		return cause
+	}
+	for _, err := range errs {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+	}
+	return nil
+}
+
+func (p *provider) requestFailure(ctx context.Context, stage Stage, c *call, err error) *Failure {
 	var f *Failure
 	var rejection *oauth2.RetrieveError
+	cause := timeoutCause(ctx, err)
 	switch {
-	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
-		f = p.fail(Unavailable, stage, "timeout")
+	case cause != nil:
+		f = p.fail(Unavailable, stage, ReasonTimeout)
+		f.cause = cause
 	case errors.As(err, &rejection):
 		f = p.remoteFailure(stage, rejection.ErrorCode, c.status)
 	case c.status == 0 || c.status == 429 || c.status >= 500:
-		f = p.fail(Unavailable, stage, "provider_unavailable")
-	case stage == "discovery":
-		f = p.fail(Misconfigured, stage, "invalid_discovery")
+		f = p.fail(Unavailable, stage, ReasonProviderUnavailable)
+	case stage == StageDiscovery:
+		f = p.fail(Misconfigured, stage, ReasonInvalidDiscovery)
 	default:
-		f = p.fail(Denied, stage, "invalid_response")
+		f = p.fail(Denied, stage, ReasonInvalidResponse)
 	}
 	f.HTTPStatus = c.status
 	return f
@@ -106,27 +126,30 @@ func (p *provider) exchange(ctx context.Context, s *discoveredState, code string
 	call := p.call(false)
 	tok, err := s.oauth.Exchange(oidc.ClientContext(ctx, call.client()), code, oauth2.VerifierOption(a.Verifier))
 	if err != nil {
-		return Identity{}, p.requestFailure(ctx, "exchange", call, err)
+		return Identity{}, p.requestFailure(ctx, StageExchange, call, err)
 	}
 	raw, _ := tok.Extra("id_token").(string)
 	if raw == "" {
-		return Identity{}, p.fail(Denied, "exchange", "missing_id_token")
+		return Identity{}, p.fail(Denied, StageExchange, ReasonMissingIDToken)
 	}
 	v := new(verification)
 	t, err := s.verifier.Verify(context.WithValue(ctx, verificationKey{}, v), raw)
 	if err != nil {
 		var fetch fetchError
+		cause := timeoutCause(ctx, err, v.err)
 		switch {
-		case ctx.Err() != nil:
-			return Identity{}, p.fail(Unavailable, "verify", "timeout")
+		case cause != nil:
+			f := p.fail(Unavailable, StageVerify, ReasonTimeout)
+			f.cause = cause
+			return Identity{}, f
 		case errors.As(v.err, &fetch):
-			f := p.fail(Unavailable, "verify", "keys_unavailable")
+			f := p.fail(Unavailable, StageVerify, ReasonKeysUnavailable)
 			f.HTTPStatus = fetch.status
 			return Identity{}, f
 		case v.err != nil:
-			return Identity{}, p.fail(Denied, "verify", "bad_signature")
+			return Identity{}, p.fail(Denied, StageVerify, ReasonBadSignature)
 		default:
-			return Identity{}, p.fail(Denied, "verify", "invalid_token")
+			return Identity{}, p.fail(Denied, StageVerify, ReasonInvalidToken)
 		}
 	}
 	if t.Issuer != p.Issuer ||
@@ -134,24 +157,24 @@ func (p *provider) exchange(ctx context.Context, s *discoveredState, code string
 		t.IssuedAt.IsZero() ||
 		t.IssuedAt.After(p.clock().Add(time.Minute)) ||
 		!t.IssuedAt.Before(t.Expiry) {
-		return Identity{}, p.fail(Denied, "verify", "invalid_claims")
+		return Identity{}, p.fail(Denied, StageVerify, ReasonInvalidClaims)
 	}
 	if a.Nonce == "" || subtle.ConstantTimeCompare([]byte(a.Nonce), []byte(t.Nonce)) != 1 {
-		return Identity{}, p.fail(Denied, "verify", "nonce_invalid")
+		return Identity{}, p.fail(Denied, StageVerify, ReasonNonceInvalid)
 	}
 	if refused := p.refusedAudiences(t.Audience); refused != nil {
-		f := p.fail(Denied, "verify", "audience_invalid")
+		f := p.fail(Denied, StageVerify, ReasonAudienceInvalid)
 		f.Audiences = refused
 		return Identity{}, f
 	}
 	var claims map[string]json.RawMessage
 	if t.Claims(&claims) != nil {
-		return Identity{}, p.fail(Denied, "verify", "invalid_claims")
+		return Identity{}, p.fail(Denied, StageVerify, ReasonInvalidClaims)
 	}
 	var party string
 	if azp, ok := claims["azp"]; ok || len(t.Audience) > 1 {
 		if json.Unmarshal(azp, &party) != nil || party != p.ClientID {
-			return Identity{}, p.fail(Denied, "verify", "party_invalid")
+			return Identity{}, p.fail(Denied, StageVerify, ReasonPartyInvalid)
 		}
 	}
 	return p.identity(ctx, s, t.Subject, claims, tok)

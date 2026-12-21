@@ -125,7 +125,7 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 		return Start{}, unknownProvider()
 	}
 	if r.Method != http.MethodGet {
-		return Start{}, p.fail(Denied, "start", "wrong_method")
+		return Start{}, p.fail(Denied, StageStart, ReasonWrongMethod)
 	}
 	state, binding := random(), random()
 	cookie := c.cookie(p, state, binding)
@@ -135,7 +135,7 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 		if ck != nil && strings.HasPrefix(ck.Name, prefix) && len(ck.Name) == len(cookie.Name) {
 			names[ck.Name] = true
 			if len(names) >= c.maxPending {
-				return Start{}, p.fail(Limited, "start", "too_many_attempts")
+				return Start{}, p.fail(Limited, StageStart, ReasonTooManyAttempts)
 			}
 		}
 	}
@@ -157,10 +157,12 @@ func (c *Client) Begin(ctx context.Context, key string, r Request) (Start, error
 		Expires:     now.Add(c.attemptLifetime),
 	}
 	if err := c.store.Put(ctx, digest(c.prefix, key, state, binding), a, now); err != nil {
+		f := p.fail(Unavailable, StageStore, ReasonStoreDown)
 		if errors.Is(err, ErrFull) {
-			return Start{}, p.fail(Unavailable, "store", "store_full")
+			f.Reason = ReasonStoreFull
 		}
-		return Start{}, p.fail(Unavailable, "store", "store_down")
+		f.cause = ctx.Err()
+		return Start{}, f
 	}
 	return Start{
 		URL: s.oauth.AuthCodeURL(state,
@@ -195,14 +197,14 @@ func (c *Client) Finish(ctx context.Context, key string, r Request) (Result, *ht
 	}
 	q, ok := callbackQuery(r.RawQuery)
 	if !ok || r.Method != http.MethodGet || r.EscapedPath != p.LocalCallbackPath {
-		return Result{}, nil, p.fail(Denied, "callback", "invalid_callback")
+		return Result{}, nil, p.fail(Denied, StageCallback, ReasonInvalidCallback)
 	}
 	s, err := p.ready(ctx)
 	if err != nil {
 		return Result{}, nil, err
 	}
 	if (s.responseIssuer || q.Has("iss")) && q.Get("iss") != p.Issuer {
-		return Result{}, nil, p.fail(Denied, "callback", "wrong_issuer")
+		return Result{}, nil, p.fail(Denied, StageCallback, ReasonWrongIssuer)
 	}
 	state := q.Get("state")
 	clear := c.cookie(p, state, "")
@@ -216,21 +218,23 @@ func (c *Client) Finish(ctx context.Context, key string, r Request) (Result, *ht
 		}
 	}
 	if matches != 1 || binding == "" {
-		return Result{}, nil, p.fail(Denied, "callback", "state_invalid")
+		return Result{}, nil, p.fail(Denied, StageCallback, ReasonStateInvalid)
 	}
 	now := c.clock()
 	a, found, err := c.store.Take(ctx, digest(c.prefix, key, state, binding), now)
 	if err != nil {
-		return Result{}, nil, p.fail(Unavailable, "store", "store_down")
+		f := p.fail(Unavailable, StageStore, ReasonStoreDown)
+		f.cause = ctx.Err()
+		return Result{}, nil, f
 	}
 	if !found || !a.Expires.After(now) {
-		return Result{}, clear, p.fail(Denied, "callback", "state_invalid")
+		return Result{}, clear, p.fail(Denied, StageCallback, ReasonStateInvalid)
 	}
 	if a.Fingerprint != s.fingerprint || a.CallbackURL != p.CallbackURL {
-		return Result{}, clear, p.fail(Denied, "callback", "config_changed")
+		return Result{}, clear, p.fail(Denied, StageCallback, ReasonConfigChanged)
 	}
 	if q.Has("error") {
-		return Result{}, clear, p.remoteFailure("callback", q.Get("error"), 0)
+		return Result{}, clear, p.remoteFailure(StageCallback, q.Get("error"), 0)
 	}
 	id, err := p.exchange(ctx, s, q.Get("code"), a)
 	if err != nil {

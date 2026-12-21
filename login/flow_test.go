@@ -27,8 +27,8 @@ func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f
 
 func newClient(t *testing.T, cfg login.Config) *login.Client {
 	t.Helper()
-	m, _ := memory.NewAttempts(100)
-	c, err := login.New(t.Context(), cfg, m)
+	cfg.Store, _ = memory.NewAttempts(100)
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func begin(t *testing.T, c *login.Client, i *logintest.Issuer, claims map[string
 	}
 }
 
-func failure(t *testing.T, err error, kind login.Kind, reason string) {
+func failure(t *testing.T, err error, kind login.Kind, reason login.Reason) {
 	t.Helper()
 	var f *login.Failure
 	if !errors.As(err, &f) || f.Kind != kind || reason != "" && f.Reason != reason {
@@ -130,7 +130,7 @@ func TestRefusedAudiences(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"aud": tc.aud, "azp": client}))
 			var f *login.Failure
-			if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "audience_invalid" {
+			if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != login.StageVerify || f.Reason != login.ReasonAudienceInvalid {
 				t.Fatalf("got %v, want Denied verify audience_invalid", err)
 			}
 			if !slices.Equal(f.Audiences, tc.want) {
@@ -154,7 +154,7 @@ func TestRefusedAudiences(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, tc.claims))
 			var f *login.Failure
-			if !errors.As(err, &f) || f.Kind != login.Denied || f.Reason == "audience_invalid" {
+			if !errors.As(err, &f) || f.Kind != login.Denied || f.Reason == login.ReasonAudienceInvalid {
 				t.Fatalf("got %v, want another denial", err)
 			}
 			if f.Audiences != nil {
@@ -225,7 +225,7 @@ func TestCancellationAndRedaction(t *testing.T) {
 			t.Fatal("cancellation not sanitized")
 		}
 		_, _, err = c.Finish(t.Context(), "test", r)
-		failure(t, err, login.Denied, "state_invalid")
+		failure(t, err, login.Denied, login.ReasonStateInvalid)
 	}
 	if i.Exchanges() != 0 {
 		t.Fatal("cancellation exchanged a code")
@@ -281,6 +281,29 @@ func TestUserInfo(t *testing.T) {
 	}
 }
 
+func TestSigningAlgorithms(t *testing.T) {
+	i := logintest.New(t)
+	for _, alg := range []string{"RS256", "ES256", "ES384", "PS256", "EdDSA"} {
+		t.Run(alg, func(t *testing.T) {
+			i.SetAlgorithm(t, alg)
+			cfg := i.Config()
+			if !slices.Equal(cfg.Providers[0].SigningAlgorithms, []string{alg}) {
+				t.Fatalf("unexpected signing algorithms: %v", cfg.Providers[0].SigningAlgorithms)
+			}
+			c := newClient(t, cfg)
+			for pass := range 2 {
+				if pass == 1 {
+					i.Rotate(t)
+				}
+				res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
+				if err != nil || res.Identity.Subject != "person-1" {
+					t.Fatalf("login %d with %s failed: %v", pass+1, alg, err)
+				}
+			}
+		})
+	}
+}
+
 func TestKeyRotationAndOutage(t *testing.T) {
 	i := logintest.New(t)
 	cfg := i.Config()
@@ -309,7 +332,7 @@ func TestKeyRotationAndOutage(t *testing.T) {
 		wg.Go(func() {
 			_, _, err := c.Finish(t.Context(), "test", r)
 			var f *login.Failure
-			if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Reason != "keys_unavailable" || f.HTTPStatus != 503 {
+			if !errors.As(err, &f) || f.Kind != login.Unavailable || f.Reason != login.ReasonKeysUnavailable || f.HTTPStatus != 503 {
 				t.Errorf("wrong failure: %v", err)
 			}
 		})
@@ -372,7 +395,7 @@ func TestLimits(t *testing.T) {
 		r.Cookies = append(r.Cookies, a.Cookie)
 	}
 	_, err := c.Begin(t.Context(), "test", r)
-	failure(t, err, login.Limited, "too_many_attempts")
+	failure(t, err, login.Limited, login.ReasonTooManyAttempts)
 }
 
 func TestSessionCookieCoexistence(t *testing.T) {
@@ -418,12 +441,14 @@ func (b badVerifier) Put(ctx context.Context, key [32]byte, a login.Attempt, now
 func TestProviderRejectsBadPKCE(t *testing.T) {
 	i := logintest.New(t)
 	m, _ := memory.NewAttempts(4)
-	c, err := login.New(t.Context(), i.Config(), badVerifier{m})
+	cfg := i.Config()
+	cfg.Store = badVerifier{m}
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = c.Finish(t.Context(), "test", begin(t, c, i, nil))
-	failure(t, err, login.Denied, "invalid_grant")
+	failure(t, err, login.Denied, login.ReasonInvalidGrant)
 	if i.Exchanges() != 1 {
 		t.Fatal("repeated exchange")
 	}
@@ -441,7 +466,7 @@ func TestTwoRegistrations(t *testing.T) {
 	wrong := r
 	wrong.EscapedPath = "/second"
 	_, clear, err := c.Finish(t.Context(), "second", wrong)
-	failure(t, err, login.Denied, "state_invalid")
+	failure(t, err, login.Denied, login.ReasonStateInvalid)
 	if clear != nil || i.Exchanges() != 0 {
 		t.Fatal("another registration touched the pending login")
 	}
@@ -476,17 +501,64 @@ func (offlineStore) Take(context.Context, [32]byte, time.Time) (login.Attempt, b
 func TestStoreFailure(t *testing.T) {
 	i := logintest.New(t)
 	m, _ := memory.NewAttempts(1)
-	c, err := login.New(t.Context(), i.Config(), offlineStore{m})
+	cfg := i.Config()
+	cfg.Store = offlineStore{m}
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := begin(t, c, i, nil)
 	_, err = c.Begin(t.Context(), "test", login.Request{Method: http.MethodGet})
-	failure(t, err, login.Unavailable, "store_full")
+	failure(t, err, login.Unavailable, login.ReasonStoreFull)
 	_, clear, err := c.Finish(t.Context(), "test", r)
-	failure(t, err, login.Unavailable, "store_down")
-	if clear != nil || i.Exchanges() != 0 || strings.Contains(err.Error(), "private") {
+	failure(t, err, login.Unavailable, login.ReasonStoreDown)
+	if clear != nil || i.Exchanges() != 0 || errors.Unwrap(err) != nil || strings.Contains(err.Error(), "private") {
 		t.Fatal("cleared cookie, exchanged code or leaked store failure")
+	}
+}
+
+func TestCanceledStoreCalls(t *testing.T) {
+	i := logintest.New(t)
+	c := newClient(t, i.Config())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, putErr := c.Begin(ctx, "test", login.Request{Method: http.MethodGet})
+	_, _, takeErr := c.Finish(ctx, "test", begin(t, c, i, nil))
+	for _, err := range []error{putErr, takeErr} {
+		var f *login.Failure
+		if !errors.As(err, &f) || f.Stage != login.StageStore || !errors.Is(err, login.ErrUnavailable) || !errors.Is(err, context.Canceled) {
+			t.Errorf("store failure = %v, want unavailable and canceled", err)
+		}
+	}
+}
+
+func TestRawClaimIsolation(t *testing.T) {
+	i := logintest.New(t)
+	i.Provider.TokenClaims = []string{"role", "absent"}
+	c := newClient(t, i.Config())
+	res, _, err := c.Finish(t.Context(), "test", begin(t, c, i, map[string]any{"role": "reader", "absent": nil}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Identity
+	raw, src, ok := id.RawClaim("role")
+	if !ok || src != login.IDToken || string(raw) != `"reader"` {
+		t.Fatalf("initial RawClaim = %s, %v, %v", raw, src, ok)
+	}
+	raw[1] = 'x'
+	if got, src, ok := id.RawClaim("role"); !ok || src != login.IDToken || string(got) != `"reader"` {
+		t.Fatalf("modified RawClaim = %s, %v, %v", got, src, ok)
+	}
+	if got, ok := id.ClaimString("role"); !ok || got != "reader" {
+		t.Fatalf("ClaimString = %q, %v", got, ok)
+	}
+	if got, ok := id.TokenString("role"); !ok || got != "reader" {
+		t.Fatalf("TokenString = %q, %v", got, ok)
+	}
+	for _, name := range []string{"absent", "sub", "unknown"} {
+		if raw, src, ok := id.RawClaim(name); ok || raw != nil || src != login.Missing {
+			t.Errorf("RawClaim(%q) = %s, %v, %v", name, raw, src, ok)
+		}
 	}
 }
 
@@ -573,7 +645,7 @@ func TestClaimKeys(t *testing.T) {
 	}
 
 	t.Run("claim without a verified source", func(t *testing.T) {
-		id := login.Identity{Claims: map[string]json.RawMessage{"roles": json.RawMessage(`{"admin":{}}`)}}
+		var id login.Identity
 		if got, ok := id.ClaimKeys("roles"); ok || got != nil {
 			t.Fatalf("ClaimKeys() = (%#v, %v), want (nil, false)", got, ok)
 		}
@@ -591,6 +663,14 @@ func TestObjectClaimSelection(t *testing.T) {
 	}
 	keys := func(t *testing.T, id login.Identity, want []string, source login.Source) {
 		t.Helper()
+		signed, ok := id.TokenKeys("roles")
+		if source == login.IDToken {
+			if !ok || !slices.Equal(signed, want) {
+				t.Fatalf("TokenKeys = %v, %v, want %v", signed, ok, want)
+			}
+		} else if ok || signed != nil {
+			t.Fatalf("TokenKeys accepted UserInfo roles: %v", signed)
+		}
 		if got, ok := id.ClaimKeys("roles"); !ok || !slices.Equal(got, want) || id.Source("roles") != source {
 			t.Fatalf("ClaimKeys(roles) = (%v, %v) source=%v, want %v from %v", got, ok, id.Source("roles"), want, source)
 		}
@@ -678,7 +758,7 @@ func TestUserInfoClaims(t *testing.T) {
 		if _, ok := id.TokenString("department"); ok {
 			t.Fatal("UserInfo department satisfied TokenString")
 		}
-		if _, ok := id.Claims["extra"]; ok {
+		if _, _, ok := id.RawClaim("extra"); ok {
 			t.Fatal("unrequested UserInfo claim leaked")
 		}
 		if email, ok := id.VerifiedEmail(); !ok || email != "user@example.org" || id.Source("email") != login.IDToken {
@@ -800,7 +880,7 @@ func TestClaimOverage(t *testing.T) {
 			t.Fatal("cookie not cleared")
 		}
 		var f *login.Failure
-		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" || f.Field != "groups" {
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != login.StageVerify || f.Reason != login.ReasonClaimOverage || f.Field != "groups" {
 			t.Fatalf("got %v, want Denied verify claim_overage groups", err)
 		}
 	})
@@ -816,7 +896,7 @@ func TestClaimOverage(t *testing.T) {
 			},
 		}))
 		var f *login.Failure
-		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" {
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != login.StageVerify || f.Reason != login.ReasonClaimOverage {
 			t.Fatalf("got %v, want Denied verify claim_overage", err)
 		}
 	})
@@ -869,7 +949,7 @@ func TestClaimOverage(t *testing.T) {
 
 		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, overage))
 		var f *login.Failure
-		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "verify" || f.Reason != "claim_overage" || f.Field != "groups" {
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != login.StageVerify || f.Reason != login.ReasonClaimOverage || f.Field != "groups" {
 			t.Fatalf("got %v, want Denied verify claim_overage groups", err)
 		}
 	})
@@ -888,7 +968,7 @@ func TestClaimOverage(t *testing.T) {
 
 		_, _, err := c.Finish(t.Context(), "test", begin(t, c, i, nil))
 		var f *login.Failure
-		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != "userinfo" || f.Reason != "claim_overage" || f.Field != "groups" {
+		if !errors.As(err, &f) || f.Kind != login.Denied || f.Stage != login.StageUserInfo || f.Reason != login.ReasonClaimOverage || f.Field != "groups" {
 			t.Fatalf("got %v, want Denied userinfo claim_overage groups", err)
 		}
 	})
@@ -966,7 +1046,8 @@ func TestConfigClockAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := login.New(t.Context(), cfg, store)
+	cfg.Store = store
+	c, err := login.New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -985,7 +1066,7 @@ func TestConfigClockAndLimits(t *testing.T) {
 	}
 	r.Cookies = append(r.Cookies, second.Cookie)
 	_, err = c.Begin(t.Context(), "test", r)
-	failure(t, err, login.Limited, "too_many_attempts")
+	failure(t, err, login.Limited, login.ReasonTooManyAttempts)
 
 	// Advance clock right to AttemptLifetime: attempt must be expired.
 	u, err := url.Parse(i.Authorize(t, first.URL, nil))
@@ -999,7 +1080,7 @@ func TestConfigClockAndLimits(t *testing.T) {
 		EscapedPath: u.EscapedPath(),
 		Cookies:     []*http.Cookie{first.Cookie},
 	})
-	failure(t, err, login.Denied, "state_invalid")
+	failure(t, err, login.Denied, login.ReasonStateInvalid)
 
 	// iat ahead of injected clock beyond 1m skew is rejected.
 	now = time.Now()
@@ -1019,7 +1100,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 		uiRaw          string
 		wantCalls      int
 		wantKind       login.Kind
-		wantReason     string
+		wantReason     login.Reason
 		wantEmail      string
 		wantEmailSrc   login.Source
 		wantVerified   bool
@@ -1134,7 +1215,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 			uiBody:     map[string]any{"sub": "u2", "email": "u1@example.org", "email_verified": true},
 			wantCalls:  1,
 			wantKind:   login.Denied,
-			wantReason: "subject_mismatch",
+			wantReason: login.ReasonSubjectMismatch,
 		},
 		{
 			name:       "http 500 still unavailable",
@@ -1142,7 +1223,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 			uiStatus:   http.StatusInternalServerError,
 			wantCalls:  1,
 			wantKind:   login.Unavailable,
-			wantReason: "provider_unavailable",
+			wantReason: login.ReasonProviderUnavailable,
 		},
 		{
 			name:       "malformed json still invalid_response",
@@ -1150,7 +1231,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 			uiRaw:      "{not-json",
 			wantCalls:  1,
 			wantKind:   login.Denied,
-			wantReason: "invalid_response",
+			wantReason: login.ReasonInvalidResponse,
 		},
 		{
 			name:       "wrong email type still invalid_response",
@@ -1158,7 +1239,7 @@ func TestUserInfoBestEffort(t *testing.T) {
 			uiBody:     map[string]any{"sub": "u1", "email": 123},
 			wantCalls:  1,
 			wantKind:   login.Denied,
-			wantReason: "invalid_response",
+			wantReason: login.ReasonInvalidResponse,
 		},
 		{
 			name:         "string email_verified accepted when enabled",
@@ -1296,8 +1377,8 @@ func TestProfileClaimConsistency(t *testing.T) {
 				if got, ok := login.Claim[bool](id, "email_verified"); ok || got {
 					t.Fatalf("Claim[bool](email_verified)=(%v, %v), want (false, false)", got, ok)
 				}
-				if _, present := id.Claims["email_verified"]; present {
-					t.Fatalf("stale Claims[email_verified] present: %s", id.Claims["email_verified"])
+				if raw, _, present := id.RawClaim("email_verified"); present {
+					t.Fatalf("stale RawClaim(email_verified) present: %s", raw)
 				}
 				if _, ok := id.VerifiedEmail(); ok {
 					t.Fatal("VerifiedEmail() succeeded, want unverified")
@@ -1327,8 +1408,8 @@ func TestProfileClaimConsistency(t *testing.T) {
 		if id.EmailVerified != nil || id.Source("email_verified") != login.Missing {
 			t.Fatalf("EmailVerified=%v src=%v, want nil/Missing", id.EmailVerified, id.Source("email_verified"))
 		}
-		if _, present := id.Claims["email_verified"]; present {
-			t.Fatalf("Claims[email_verified] present: %s", id.Claims["email_verified"])
+		if raw, _, present := id.RawClaim("email_verified"); present {
+			t.Fatalf("RawClaim(email_verified) present: %s", raw)
 		}
 	})
 

@@ -23,7 +23,7 @@ Authkit adds OIDC sign-in and optional built-in accounts to Go web apps. Start w
 
 ## Keep the stores consistent
 
-- `store/memory` holds accounts, standalone sessions, and attempts with no third-party dependencies. `Accounts.Tx` records an undo step for every write and runs them in reverse when the callback fails.
+- `store/memory` holds accounts, standalone sessions, and attempts with no external storage dependencies. `Accounts.Tx` records an undo step for every write and runs them in reverse when the callback fails.
 - `store/sqlite` and `store/postgres` share queries in `internal/sqlstore`. Each exposes `NewAccounts(AccountsConfig)`, `NewAttempts(AttemptsConfig)`, and `AccountsReady`.
 - `AccountMigrations()` and `AttemptMigrations()` return a fresh copy of the embedded steps on each call, so a caller cannot change the shared list.
 - Append a schema change as a new numbered file in both `store/sqlite/migrations/account` and `store/postgres/migrations/account`, or in both `migrations/attempt` directories. Never edit a released step. Keep application foreign keys and rows intact on both engines.

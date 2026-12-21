@@ -83,6 +83,18 @@ cfg.Store = attempts
 
 `issuer.Rotate(t)` replaces the key and keeps the algorithm.
 
+## Build a verified identity for admission tests
+
+`issuer.Identity(t, idClaims, userInfoClaims)` runs the loopback authorization code flow with an ephemeral client and attempt store and returns the verified `login.Identity`. Non-standard keys in `idClaims` are requested as `TokenClaims`, and non-reserved keys in `userInfoClaims` are requested as `UserInfoClaims` under `login.UserInfoBestEffort`. The helper leaves `issuer.Provider` and `SetUserInfo` unchanged, so concurrent tests can share one issuer.
+
+```go
+issuer := logintest.New(t)
+id := issuer.Identity(t,
+	map[string]any{"sub": "user-42", "email": "alice@example.org", "email_verified": true},
+	map[string]any{"groups": []string{"report-admins"}},
+)
+```
+
 ## Check failure behavior
 
 | Scenario | How to exercise it | What to assert |

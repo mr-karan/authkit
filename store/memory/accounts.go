@@ -1,6 +1,6 @@
-// Package memory provides zero-dependency in-memory stores for authkit.
-// They are safe for concurrent use, start no goroutines, and lose state on
-// process restart.
+// Package memory provides in-memory stores for authkit with no external storage
+// dependencies. They are safe for concurrent use, start no goroutines, and lose
+// state on process restart.
 package memory
 
 import (

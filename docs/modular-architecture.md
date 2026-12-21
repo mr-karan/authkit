@@ -6,8 +6,8 @@ This document describes the package layout of authkit `v0.5` and the contracts b
 
 1. **Small interfaces owned by consumers.** Add an interface only where a second implementation is useful. Clocks, ID generators, renderers, and HTTP handlers stay plain Go functions or standard library types.
 2. **One-way dependencies.** Store packages import `account` and `login`. `account` never imports `database/sql`, SQL migrations, or drivers.
-3. **No goroutines in the core.** `login`, `account`, `ratelimit`, and the stores run every operation on the caller's goroutine. Only `accounthttp` starts a worker, and only when password recovery is on.
-4. **No security regressions.** Atomic session rotation, revision-checked revocation, single-use link redemption, bounded timing-safe password checks, and claim provenance hold across every seam.
+3. **Minimal background work.** `account`, `ratelimit`, and the stores run every operation on the caller's goroutine. `login` starts a goroutine only for a shared `LazyDiscovery` request bounded by `Timeout`. Only `accounthttp` starts a worker, and only when password recovery is on.
+4. **No security regressions.** Atomic session rotation on combined `SessionTx` stores, post-write revision rechecks on split session stores, revision-checked revocation, single-use link redemption, bounded timing-safe password checks, and claim provenance hold across every seam.
 5. **Schema compatibility.** The SQLite and PostgreSQL migration files are byte-for-byte identical to `v0.3.0`. Upgrades from `v0.3.0` or `v0.4` need no data migration.
 
 ## Package layout
@@ -187,7 +187,7 @@ After (`v0.5`):
 raw, source, ok := id.RawClaim("roles")
 ```
 
-`RawClaim` returns a copy, so a caller can no longer change the identity's claims. It also returns the `login.Source`. `login.Claim[T]`, `login.TokenClaim[T]`, and the string helpers are unchanged.
+`RawClaim` returns a copy, so a caller can no longer change the identity's claims. It also returns the `login.Source`. `login.Claim[T]`, `login.TokenClaim[T]`, and the string helpers are unchanged. Tests for admission hooks can build a verified identity with claims through `logintest.Issuer.Identity`.
 
 ### 4. `loginhttp.New` takes a `loginhttp.Config`
 
@@ -290,6 +290,7 @@ mux.Handle("/admin/invite", invite)
 | `v0.4` | `v0.5` |
 | --- | --- |
 | `account.Config.ReturnPrefix`, `Fallback`, `AfterLogout`, `Render`, `Limits` | Same fields on `accounthttp.Config` |
+| `account.Config.OnError` (all mail and reset errors) | `account.Config.OnError` receives password change notice failures. `accounthttp.Config.OnError` receives throttled, dropped, and failed reset requests. |
 | `account.Page`, `account.PageKind`, `account.PageLogin` and the other page kinds | `accounthttp.Page`, `accounthttp.PageKind`, `accounthttp.PageLogin` and the other page kinds |
 | `account.DefaultRender` | `accounthttp.DefaultRender` |
 | `account.RateLimits` | `accounthttp.RateLimits`, with a new `UsernameLimiter` field |

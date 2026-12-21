@@ -70,6 +70,7 @@ func Mount(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
 	}
 	protected, err := web.Require("reports.read", reports)
 	if err != nil {
+		_ = web.Close()
 		return nil, nil, err
 	}
 
@@ -78,6 +79,7 @@ func Mount(mux *http.ServeMux, db *sql.DB, mail account.Mailer,
 	if mail != nil {
 		invite, err := web.InviteHandler("viewer")
 		if err != nil {
+			_ = web.Close()
 			return nil, nil, err
 		}
 		mux.Handle("/admin/invite", invite)
@@ -105,7 +107,7 @@ Add a home page at `/` for successful password logins and for logout, or set `Fa
 
 | `accounthttp.Config` field | Effect |
 | --- | --- |
-| `ReturnPrefix`, `Fallback`, `AfterLogout` | Where password sign-in may return to, where it goes otherwise, and where sign-out goes. Each defaults to `/`. |
+| `ReturnPrefix`, `Fallback`, `AfterLogout` | Where password sign-in may return to, where it goes otherwise, and where sign-out goes. `ReturnPrefix` and `AfterLogout` default to `/`. `Fallback` defaults to `ReturnPrefix`. |
 | `Render` | Your own templates for every account page and refusal. See [the recipe below](#password-and-oidc-on-one-account-store). |
 | `Limits` | Form rate limits as an `accounthttp.RateLimits`. See [operating limits](operations.md#operating-limits). |
 | `OnError` | Receives throttled, dropped, and failed reset requests. |

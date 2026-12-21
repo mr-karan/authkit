@@ -52,7 +52,7 @@ Use the same membership condition for lists and for single reads. A mutation tha
 
 ## Understand the session
 
-On a successful sign-in, the service creates a fresh 256-bit random cookie value and stores its SHA-256 digest. It also revokes the session that this browser presented before. With the built-in stores, both writes and the account read run in one transaction. The cookie is host-only, HttpOnly, SameSite=Lax, and `Path=/`, and it is Secure in production. A session expires after `Config.SessionLifetime`, eight hours by default, without sliding renewal. Other browsers can stay signed in.
+On a successful sign-in, the service creates a fresh 256-bit random cookie value and stores its SHA-256 digest. It also revokes the session that this browser presented before. With the built-in stores, both writes and the account read run in one transaction. With a separate `Config.Sessions` store, the new session is written after the account read and rechecked against the current account revision. The cookie is host-only, HttpOnly, SameSite=Lax, and `Path=/`, and it is Secure in production. A session expires after `Config.SessionLifetime`, eight hours by default, without sliding renewal. Other browsers can stay signed in.
 
 For a custom route, `accounts.Authenticate(r)` reads the current user without middleware. It does not check CSRF. Wrap custom mutations in `accounts.Protect`, which applies the same origin check as the built-in handlers. A browser signs out with a same-origin POST to `/auth/logout`. `GET /auth/logout` renders a page with that form. Local logout leaves any upstream IdP session in place.
 

@@ -294,7 +294,7 @@ The account service creates the account on the first sign-in. At each later sign
 | [`accountcli`](accountcli) | Account commands (`add`, `passwd`, `role`, `disable`, `list`, and more) to mount as a subcommand of your app. |
 | [`accountmail`](accountmail) | Plain-text account mail over mandatory TLS SMTP, configured with `accountmail.SMTPConfig`. |
 | [`ratelimit`](ratelimit) | The `Limiter` interface and a fixed-window `Memory` limiter built on the standard library. `ratelimit.NewMemory(cfg)` returns `(*Memory, error)`. Keys spread over 64 locked shards by a `hash/maphash` seed per limiter, so a client cannot aim keys at one shard. A key at its limit is never evicted early, so a flood of new keys cannot reset it. |
-| [`store/memory`](store/memory) | In-memory account, session, and attempt stores with no third-party dependencies. Account lookups by ID, username, email, OIDC identity, and link use map indexes. `Tx` undoes every write when the callback returns an error. |
+| [`store/memory`](store/memory) | In-memory account, session, and attempt stores with no external storage dependencies. Account lookups by ID, username, email, OIDC identity, and link use map indexes. `Tx` undoes every write when the callback returns an error. |
 | [`store/sqlite`](store/sqlite) | SQLite 3.35+ account, session, and attempt stores. `AccountMigrations()` and `AttemptMigrations()` return copies of the embedded steps. `NewAccounts` takes `AccountsConfig`, `NewAttempts` takes `AttemptsConfig`, and `AccountsReady` checks the schema. |
 | [`store/postgres`](store/postgres) | The same API on PostgreSQL. Both SQL stores share queries in `internal/sqlstore`. |
 | [`store/storetest`](store/storetest) | Conformance suites for account, session, and attempt stores. |
@@ -305,7 +305,7 @@ The OIDC protocol code uses [go-oidc](https://github.com/coreos/go-oidc) and [x/
 
 The root [`go.mod`](go.mod) also lists `modernc.org/sqlite` and `github.com/jackc/pgx/v5`. Only the SQL store test suites import them. No library package imports a SQL driver, so your app picks its own.
 
-The demos have their own [`examples/go.mod`](examples/go.mod), which points at the root module with a `replace` directive. The session manager and SQLite driver that the demos use stay out of the root module.
+The demos have their own [`examples/go.mod`](examples/go.mod), which points at the root module with a `replace` directive. The session manager used by the web demo stays out of the root module, while the accounts demo imports its SQLite driver there.
 
 ## Scope
 

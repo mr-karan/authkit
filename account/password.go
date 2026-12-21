@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"time"
 	"unicode/utf8"
 )
 
@@ -13,7 +14,7 @@ func (s *Service) hash(ctx context.Context, password string) (string, error) {
 	}
 	h, err := s.hasher.Hash(ctx, password)
 	if err != nil {
-		return "", ErrUnavailable
+		return "", operationalError(err)
 	}
 	return h, nil
 }
@@ -32,18 +33,19 @@ func (s *Service) verify(ctx context.Context, username, password string) (creden
 	}
 	var c credential
 	stored := s.dummy
-	u, err := s.store.GetByUsername(ctx, normalize(username))
-	if err == nil {
-		if !u.Disabled && u.Issuer == "" && u.PasswordHash != "" {
+	if name, ok := NormalizeUsername(username); ok {
+		u, err := s.store.Get(ctx, Lookup{Username: name})
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return credential{}, operationalError(err)
+		}
+		if err == nil && !u.Disabled && u.Issuer == "" && u.PasswordHash != "" {
 			c = credential{id: u.ID, revision: u.Revision}
 			stored = u.PasswordHash
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return credential{}, ErrUnavailable
 	}
 	ok, err := s.hasher.Verify(ctx, password, stored)
 	if err != nil {
-		return credential{}, ErrUnavailable
+		return credential{}, operationalError(err)
 	}
 	if !ok || c.id == "" {
 		return credential{id: c.id}, ErrDenied
@@ -62,29 +64,28 @@ func (s *Service) ResetPassword(ctx context.Context, raw, password string) error
 	return s.redeem(ctx, LinkReset, raw, password)
 }
 
+func eligibleLink(u StoredUser, kind LinkKind, key string, now time.Time) bool {
+	if u.Disabled || u.Issuer != "" || u.Link.Digest != key || u.Link.Kind != kind || !u.Link.Expires.After(now) {
+		return false
+	}
+	return (kind == LinkInvite && u.PasswordHash == "") || (kind == LinkReset && u.PasswordHash != "")
+}
+
 func (s *Service) redeem(ctx context.Context, kind LinkKind, raw, password string) error {
-	if s.mailer == nil || s.links == nil || len(raw) != 43 {
+	if s.mailer == nil || len(raw) != 43 {
 		return ErrDenied
 	}
 	key := digest(raw)
-	id, err := s.links.FindLink(ctx, key, kind, s.now())
+	u, err := s.store.Get(ctx, Lookup{LinkDigest: key})
 	if err != nil {
 		return mapStoreError(err)
 	}
-	hash, err := s.hash(ctx, password)
-	if err != nil {
-		return err
+	if !eligibleLink(u, kind, key, s.now()) {
+		return ErrDenied
 	}
-	// Recheck all predicates in the store's sole consumption write after hashing.
-	username, email, err := s.links.RedeemLink(ctx, id, key, kind, hash, s.now())
-	if err != nil {
-		return mapStoreError(err)
-	}
-	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: Reason(kind), UserID: id, Username: username})
-	if kind == LinkReset {
-		s.enqueue(job{address: email, changed: true})
-	}
-	return nil
+	return s.replacePassword(ctx, u.ID, password, Reason(kind), func(current StoredUser) bool {
+		return eligibleLink(current, kind, key, s.now())
+	})
 }
 
 // ChangePassword verifies the current password and revokes all sessions and
@@ -97,17 +98,9 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 	if user.ID != c.id {
 		return ErrDenied
 	}
-	hash, err := s.hash(ctx, next)
-	if err != nil {
-		return err
-	}
-	_, email, err := s.store.SetPassword(ctx, c.id, hash, c.revision)
-	if err != nil {
-		return mapStoreError(err)
-	}
-	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: ReasonChange, UserID: user.ID, Username: user.Username})
-	s.enqueue(job{address: email, changed: true})
-	return nil
+	return s.replacePassword(ctx, c.id, next, ReasonChange, func(current StoredUser) bool {
+		return !current.Disabled && current.Revision == c.revision
+	})
 }
 
 // CreateLocal is a privileged operation that adds an active local account
@@ -117,7 +110,7 @@ func (s *Service) ChangePassword(ctx context.Context, user User, old, next strin
 func (s *Service) CreateLocal(ctx context.Context, username, email, role, password string) (string, error) {
 	username, okUser := NormalizeUsername(username)
 	email, okEmail := NormalizeEmail(email)
-	if !okUser || !okEmail || s.roles[role] == nil {
+	if !okUser || !okEmail || !s.validAssignRole(role) {
 		return "", ErrDenied
 	}
 	hash, err := s.hash(ctx, password)
@@ -128,13 +121,15 @@ func (s *Service) CreateLocal(ctx context.Context, username, email, role, passwo
 	if err != nil {
 		return "", err
 	}
-	if err := s.store.Create(ctx, StoredUser{
-		ID:           id,
-		Username:     username,
-		Email:        email,
-		Role:         role,
-		Revision:     1,
-		PasswordHash: hash,
+	if err := s.store.Tx(ctx, func(tx AccountTx) error {
+		return tx.Create(ctx, StoredUser{
+			ID:           id,
+			Username:     username,
+			Email:        email,
+			Role:         role,
+			Revision:     1,
+			PasswordHash: hash,
+		})
 	}); err != nil {
 		return "", mapStoreError(err)
 	}
@@ -147,15 +142,34 @@ func (s *Service) CreateLocal(ctx context.Context, username, email, role, passwo
 // It ends every session and cancels outstanding links in the same update.
 // OIDC accounts never get a password.
 func (s *Service) SetPassword(ctx context.Context, id, password string) error {
+	return s.replacePassword(ctx, id, password, ReasonAdmin, nil)
+}
+
+// replacePassword rechecks the authorization against the current account
+// after hashing. Changing the hash also revokes every session and link.
+func (s *Service) replacePassword(ctx context.Context, id, password string, reason Reason, allowed func(StoredUser) bool) error {
 	hash, err := s.hash(ctx, password)
 	if err != nil {
 		return err
 	}
-	username, email, err := s.store.SetPassword(ctx, id, hash, 0)
+	u, err := s.update(ctx, id, func(u *StoredUser) error {
+		if u.Issuer != "" || (allowed != nil && !allowed(*u)) {
+			return ErrNotFound
+		}
+		u.PasswordHash = hash
+		u.Revision++
+		u.Link = PendingLink{}
+		return nil
+	})
 	if err != nil {
-		return mapStoreError(err)
+		return err
 	}
-	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: ReasonAdmin, UserID: id, Username: username})
-	s.enqueue(job{address: email, changed: true})
+	s.emit(ctx, Event{Kind: EventPasswordSet, Reason: reason, UserID: id, Username: u.Username})
+	if s.mailer != nil && reason != ReasonInvite {
+		err := s.send(ctx, MailData{Kind: MailPasswordChanged, To: u.Email, Username: u.Username, Origin: s.origin})
+		if err != nil && s.report != nil {
+			s.report(err)
+		}
+	}
 	return nil
 }

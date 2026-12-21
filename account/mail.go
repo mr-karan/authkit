@@ -45,7 +45,7 @@ func (MailData) LogValue() slog.Value         { return slog.StringValue("[privat
 func (MailData) MarshalJSON() ([]byte, error) { return nil, errors.New("account: private mail data") }
 
 // Mailer delivers a message to exactly one recipient. Implementations must be
-// concurrency safe and honor cancellation. Only ErrDelivery reaches a caller.
+// concurrency safe and honor cancellation. Transport error details stay private.
 type Mailer interface {
 	Send(context.Context, Message) error
 }
@@ -103,107 +103,43 @@ func defaultFormatMail(d MailData) Message {
 	}
 }
 
-type job struct {
-	address string
-	changed bool
-}
-
-func (s *Service) enqueue(j job) {
-	if s.mailer == nil {
-		return
-	}
-	select {
-	case s.jobs <- j:
-	default:
-		if s.report != nil {
-			s.report(ErrUnavailable)
-		}
-	}
-}
-
-// RequestReset schedules a lookup without disclosing account eligibility.
-// Always return the same public response, including on an empty or full queue.
-func (s *Service) RequestReset(email string) {
-	if len(email) <= 254 {
-		s.enqueue(job{address: normalize(email)})
-	}
-}
-
-func (s *Service) buildMailSafe(d MailData) (m Message, err error) {
-	defer func() {
-		if recover() != nil {
-			m = Message{}
-			err = ErrUnavailable
-		}
-	}()
-	m = s.formatMail(d)
-	// Never allow a custom formatter to redirect links or notices to another mailbox.
-	m.To = d.To
-	return m, nil
-}
-
-func (s *Service) runJob(ctx context.Context, j job) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = ErrUnavailable
-		}
-	}()
-	work, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if j.changed {
-		m, err := s.buildMailSafe(MailData{
-			Kind:   MailPasswordChanged,
-			To:     j.address,
-			Origin: s.origin,
-		})
-		if err != nil {
-			return err
-		}
-		return s.send(work, m)
-	}
-	return s.issueReset(work, j.address)
-}
-
-func (s *Service) worker(ctx context.Context) {
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case j := <-s.jobs:
-			if err := s.runJob(ctx, j); err != nil && s.report != nil {
-				s.report(err)
-			}
-		}
-	}
-}
-
 // Invite is a privileged operation. Check that the inviter can grant role.
 // Repeating a pending invitation with the same address, name and role rotates
 // the link. Active or disabled accounts can never be invited over.
 func (s *Service) Invite(ctx context.Context, username, email, role string) error {
 	username, okUser := NormalizeUsername(username)
 	email, okEmail := NormalizeEmail(email)
-	if s.mailer == nil || s.links == nil || !okUser || !okEmail || s.roles[role] == nil {
+	if s.mailer == nil || !okUser || !okEmail || !s.validRequiredRole(role) {
 		return ErrDenied
-	}
-	uid, err := s.genID()
-	if err != nil {
-		return err
 	}
 	raw := token()
-	expires := s.now().Add(s.inviteTTL)
-	id, err := s.links.UpsertInvite(ctx, StoredUser{
-		ID:       uid,
-		Username: username,
-		Email:    email,
-		Role:     role,
-		Revision: 1,
-	}, digest(raw), expires)
-	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+	var id string
+	err := s.store.Tx(ctx, func(tx AccountTx) error {
+		u, err := tx.Get(ctx, Lookup{Email: email})
+		link := PendingLink{Digest: digest(raw), Kind: LinkInvite, Expires: s.now().Add(s.inviteTTL)}
+		if errors.Is(err, ErrNotFound) {
+			id, err = s.genID()
+			if err != nil {
+				return err
+			}
+			return tx.Create(ctx, StoredUser{
+				ID: id, Username: username, Email: email, Role: role, Revision: 1, Link: link,
+			})
+		}
+		if err != nil {
+			return err
+		}
+		if u.Disabled || u.PasswordHash != "" || u.Issuer != "" || u.Username != username || u.Role != role {
+			return ErrConflict
+		}
+		id, u.Link = u.ID, link
+		return tx.Update(ctx, u)
+	})
+	if errors.Is(err, ErrConflict) {
 		return ErrDenied
 	}
 	if err != nil {
-		return ErrUnavailable
+		return mapStoreError(err)
 	}
 	if err := s.deliverLink(ctx, raw, MailData{
 		Kind:     MailInvite,
@@ -219,19 +155,40 @@ func (s *Service) Invite(ctx context.Context, username, email, role string) erro
 	return nil
 }
 
-func (s *Service) issueReset(ctx context.Context, email string) error {
-	email, ok := NormalizeEmail(email)
-	if s.links == nil || !ok {
+// RequestReset sends a reset email synchronously if the account is eligible.
+// Return a generic response to the browser regardless of the result.
+func (s *Service) RequestReset(ctx context.Context, email string) error {
+	if s.mailer == nil {
 		return nil
+	}
+	email, ok := NormalizeEmail(email)
+	if !ok {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	raw := token()
-	now := s.now()
-	username, err := s.links.IssueReset(ctx, email, digest(raw), now.Add(s.resetTTL), now.Add(s.resetCooldown), now)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return ErrUnavailable
+	var username string
+	err := s.store.Tx(ctx, func(tx AccountTx) error {
+		u, err := tx.Get(ctx, Lookup{Email: email})
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		if u.Disabled || u.Issuer != "" || u.PasswordHash == "" || now.Before(u.ResetAfter) {
+			return nil
+		}
+		username = u.Username
+		u.Link = PendingLink{Digest: digest(raw), Kind: LinkReset, Expires: now.Add(s.resetTTL)}
+		u.ResetAfter = now.Add(s.resetCooldown)
+		return tx.Update(ctx, u)
+	})
+	if err != nil || username == "" {
+		return mapStoreError(err)
 	}
 	return s.deliverLink(ctx, raw, MailData{
 		Kind:     MailReset,
@@ -243,31 +200,49 @@ func (s *Service) issueReset(ctx context.Context, email string) error {
 	})
 }
 
-func (s *Service) send(ctx context.Context, m Message) (err error) {
+func (s *Service) send(ctx context.Context, d MailData) (err error) {
 	defer func() {
 		if recover() != nil {
 			err = ErrUnavailable
 		}
 	}()
-	if sendErr := s.mailer.Send(ctx, m); sendErr != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m := s.formatMail(d)
+	// A custom formatter cannot redirect an account link or notice.
+	m.To = d.To
+	if err := s.mailer.Send(ctx, m); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrDelivery
 	}
 	return nil
 }
 
 func (s *Service) deliverLink(ctx context.Context, raw string, d MailData) error {
-	m, err := s.buildMailSafe(d)
+	err := s.send(ctx, d)
 	if err == nil {
-		err = s.send(ctx, m)
+		return nil
 	}
-	if err != nil {
-		// A timeout or panic might happen before or after delivery. Only invalidate this exact link.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		if dbErr := s.links.ClearLink(cleanup, digest(raw)); dbErr != nil {
-			return ErrUnavailable
+	// A delayed failure must not invalidate a newer link for this account.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	key := digest(raw)
+	dbErr := s.store.Tx(cleanup, func(tx AccountTx) error {
+		u, err := tx.Get(cleanup, Lookup{LinkDigest: key})
+		if errors.Is(err, ErrNotFound) {
+			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		u.Link = PendingLink{}
+		return tx.Update(cleanup, u)
+	})
+	if dbErr != nil && ctx.Err() == nil {
+		return ErrUnavailable
 	}
-	return nil
+	return err
 }

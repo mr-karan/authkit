@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 )
 
@@ -45,4 +46,37 @@ func (s *Service) failed(ctx context.Context, e Event, err error) {
 		e.Reason = ReasonUnavailable
 	}
 	s.emit(ctx, e)
+}
+
+// LogValue returns the audit fields without exposing account credentials.
+func (e Event) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("kind", string(e.Kind)), slog.String("method", e.Method),
+		slog.String("user_id", e.UserID), slog.String("username", e.Username),
+		slog.String("issuer", e.Issuer), slog.String("subject", e.Subject),
+		slog.String("role", e.Role), slog.String("reason", string(e.Reason)), slog.Time("time", e.Time),
+	)
+}
+
+// LogValue omits email, external identity, groups and grants.
+func (u User) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("id", u.ID), slog.String("username", u.Username), slog.String("role", u.Role))
+}
+
+// LogValue exposes the refusal reason to server logs.
+func (e *RefusedError) LogValue() slog.Value {
+	if e == nil {
+		return slog.Value{}
+	}
+	return slog.GroupValue(slog.String("reason", string(e.Reason)))
+}
+
+// ReportLoginLimit records a password attempt blocked before verification.
+// Pass the limiter error if the check failed, or nil for a throttled request.
+func (s *Service) ReportLoginLimit(ctx context.Context, err error) {
+	reason := ReasonLimited
+	if err != nil {
+		reason = ReasonUnavailable
+	}
+	s.emit(ctx, Event{Kind: EventLoginFailed, Method: "password", Reason: reason})
 }

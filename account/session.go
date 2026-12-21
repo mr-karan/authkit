@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"time"
-
-	"github.com/mr-karan/authkit/login"
 )
 
 // User is a snapshot of the current account for one request.
@@ -30,7 +28,12 @@ func (u User) Can(action string) bool { return u.ID != "" && u.grants[action] }
 
 type userKey struct{}
 
-// Current returns the user loaded by RequireLogin or Require.
+// WithUser returns a context carrying an authenticated account for Current.
+func WithUser(ctx context.Context, u User) context.Context {
+	return context.WithValue(ctx, userKey{}, u)
+}
+
+// Current returns the account set by WithUser, if any.
 func Current(r *http.Request) (User, bool) {
 	u, ok := r.Context().Value(userKey{}).(User)
 	return u, ok
@@ -53,46 +56,33 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: age})
 }
 
-// SignInOIDC is a loginhttp.SignIn hook for verified callbacks. Accounts
-// must have been provisioned for this exact issuer and subject. It stores no
-// groups and clears any snapshot an earlier AdmitOIDC sign-in stored.
-// Authkit refusals return *RefusedError, which matches errors.Is(err, ErrDenied).
-func (s *Service) SignInOIDC(w http.ResponseWriter, r *http.Request, id login.Identity) error {
-	ctx := r.Context()
-	e := Event{Method: "oidc", Issuer: id.Issuer, Subject: id.Subject}
-	if id.Issuer == "" || id.Subject == "" {
-		e.Reason = ReasonNotProvisioned
-		s.failed(ctx, e, ErrDenied)
-		return refused(e.Reason)
-	}
-	u, err := s.store.GetByOIDC(ctx, id.Issuer, id.Subject)
-	switch {
-	case errors.Is(err, ErrNotFound):
-		e.Reason, err = ReasonNotProvisioned, ErrDenied
-	case err != nil:
-		err = ErrUnavailable
-	case u.Disabled:
-		e.UserID, e.Username, e.Reason, err = u.ID, u.Username, ReasonDisabled, ErrDenied
-	default:
-		e.UserID, e.Username = u.ID, u.Username
-		rev, uerr := s.store.UpdateOIDC(ctx, u.ID, OIDCUpdate{})
-		switch {
-		case errors.Is(uerr, ErrNotFound):
-			e.Reason, err = ReasonChanged, ErrDenied
-		case uerr != nil:
-			err = ErrUnavailable
-		default:
-			err = s.start(w, r, credential{id: u.ID, revision: rev}, &e)
+// Protect guards a browser handler against cross-site requests. GET, HEAD
+// and OPTIONS pass. Every other method needs exactly one Origin header equal
+// to Config.Origin and must pass http.CrossOriginProtection, which refuses a
+// cross-site or same-site Sec-Fetch-Site. Refused requests get 403. Protect
+// also sets Cache-Control: no-store and Referrer-Policy: same-origin. The
+// account routes, Require and RequireLogin already use it. Wrap your own
+// state-changing handlers that rely on Authenticate in it, and keep GET
+// handlers free of side effects.
+func (s *Service) Protect(next http.Handler) http.Handler {
+	guarded := s.cop.Handler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		// A no-referrer policy can send Origin: null on form POSTs.
+		w.Header().Set("Referrer-Policy", "same-origin")
+		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
+			origins := r.Header.Values("Origin")
+			if len(origins) != 1 || origins[0] != s.origin {
+				http.Error(w, "Forbidden", 403)
+				return
+			}
 		}
-	}
-	if err != nil {
-		s.failed(ctx, e, err)
-		if errors.Is(err, ErrDenied) {
-			return refused(e.Reason)
-		}
-	}
-	return err
+		guarded.ServeHTTP(w, r)
+	})
 }
+
+// ClearSessionCookie expires the browser cookie without modifying storage.
+func (s *Service) ClearSessionCookie(w http.ResponseWriter) { s.setCookie(w, "") }
 
 // SignInPassword verifies credentials and rotates the current session.
 // Custom handlers must enforce rate limits and same-origin requests.
@@ -106,7 +96,14 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 		e.Username = normalize(username)
 	}
 	if err == nil {
-		err = s.start(w, r, c, &e)
+		e.Reason = ReasonChanged
+		err = s.start(w, r, &e, func(tx AccountTx) (StoredUser, EventKind, error) {
+			u, err := tx.Get(r.Context(), Lookup{ID: c.id})
+			if err == nil && (u.Disabled || u.Issuer != "" || u.Revision != c.revision) {
+				err = ErrNotFound
+			}
+			return u, "", err
+		})
 	}
 	if err != nil {
 		s.failed(r.Context(), e, err)
@@ -117,91 +114,104 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	return err
 }
 
-func (s *Service) persistSession(ctx context.Context, sess Session, replaceDigest string, e *Event) (StoredUser, error) {
-	if s.atomic != nil {
-		u, err := s.atomic.StartSession(ctx, sess, replaceDigest, func(role string) bool {
-			return s.roles[role] != nil
-		})
-		switch {
-		case errors.Is(err, ErrNotFound):
-			e.Reason = ReasonChanged
-			return StoredUser{}, ErrDenied
-		case errors.Is(err, ErrDenied):
-			e.Reason = ReasonUnknownRole
-			return StoredUser{}, ErrDenied
-		case err != nil:
-			return StoredUser{}, ErrUnavailable
-		}
-		return u, nil
-	}
-	return s.persistSplitSession(ctx, sess, replaceDigest, e)
-}
-
-func (s *Service) persistSplitSession(ctx context.Context, sess Session, replaceDigest string, e *Event) (StoredUser, error) {
-	u, err := s.store.GetByID(ctx, sess.UserID)
-	if errors.Is(err, ErrNotFound) || (err == nil && (u.Disabled || u.Revision != sess.Revision)) {
-		e.Reason = ReasonChanged
-		return StoredUser{}, ErrDenied
-	}
-	if err != nil {
-		return StoredUser{}, ErrUnavailable
-	}
-	if s.roles[u.Role] == nil {
-		e.Reason = ReasonUnknownRole
-		return StoredUser{}, ErrDenied
-	}
-	if err := s.sessions.CreateSession(ctx, sess); err != nil {
-		return StoredUser{}, ErrUnavailable
-	}
-	// Recheck after writing to the session store so a concurrent disable,
-	// revocation, or role removal cannot leave a live cookie behind.
-	u2, err := s.store.GetByID(ctx, sess.UserID)
-	if err != nil || u2.Disabled || u2.Revision != sess.Revision || s.roles[u2.Role] == nil {
-		_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return StoredUser{}, ErrUnavailable
-		}
-		if err == nil && !u2.Disabled && u2.Revision == sess.Revision && s.roles[u2.Role] == nil {
-			e.Reason = ReasonUnknownRole
-		} else {
-			e.Reason = ReasonChanged
-		}
-		return StoredUser{}, ErrDenied
-	}
-	if replaceDigest != "" && replaceDigest != sess.Digest {
-		if _, err := s.sessions.DeleteSession(ctx, replaceDigest); err != nil && !errors.Is(err, ErrNotFound) {
-			_, _ = s.sessions.DeleteSession(context.WithoutCancel(ctx), sess.Digest)
-			return StoredUser{}, ErrUnavailable
-		}
-	}
-	return u2, nil
-}
-
-// start rotates the browser's session and reports the login. When the
-// account changed since c was read, it sets the reason for the caller's
-// login_failed event.
-func (s *Service) start(w http.ResponseWriter, r *http.Request, c credential, e *Event) error {
+// start resolves the account and rotates the browser session together when
+// the transaction supports SessionTx. No cookie or success event escapes a rollback.
+func (s *Service) start(w http.ResponseWriter, r *http.Request, e *Event, resolve func(AccountTx) (StoredUser, EventKind, error)) error {
 	ctx := r.Context()
 	raw := token()
-	sess := Session{
-		Digest:   digest(raw),
-		UserID:   c.id,
-		Revision: c.revision,
-		Expires:  s.now().Add(s.lifetime),
-	}
-	var replaceDigest string
+	var replace string
 	if old := s.cookieValue(r); old != "" {
-		replaceDigest = digest(old)
+		replace = digest(old)
 	}
-	u, err := s.persistSession(ctx, sess, replaceDigest, e)
+	var u StoredUser
+	var change EventKind
+	var sess Session
+	var separate bool
+	for attempt := 0; ; attempt++ {
+		err := s.store.Tx(ctx, func(tx AccountTx) error {
+			var err error
+			u, change, err = resolve(tx)
+			if err != nil {
+				return err
+			}
+			if !s.roleAllowed(u.Role) {
+				e.Reason = ReasonUnknownRole
+				return ErrDenied
+			}
+			sess = Session{Digest: digest(raw), UserID: u.ID, Revision: u.Revision, Expires: s.now().Add(s.lifetime)}
+			stx := s.sessionTx(tx)
+			separate = stx == nil
+			if separate {
+				return nil
+			}
+			if err := stx.CreateSession(ctx, sess); err != nil {
+				return err
+			}
+			if replace != "" && replace != sess.Digest {
+				if _, err := stx.DeleteSession(ctx, replace); err != nil && !errors.Is(err, ErrNotFound) {
+					return err
+				}
+			}
+			return nil
+		})
+		// Another admission may have created this exact identity first.
+		if attempt == 0 && change == EventCreated && errors.Is(err, ErrConflict) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, ErrConflict) {
+				e.Reason = ReasonConflict
+			}
+			return mapStoreError(err)
+		}
+		break
+	}
+	e.UserID, e.Username, e.Role = u.ID, u.Username, u.Role
+	if change != "" {
+		ev := *e
+		ev.Kind, ev.Reason = change, ReasonSignIn
+		if change == EventCreated {
+			ev.Reason = ReasonOIDC
+		}
+		s.emit(ctx, ev)
+	}
+	if separate {
+		if err := s.persistSplitSession(ctx, sess, replace, e); err != nil {
+			return err
+		}
+	}
+	s.setCookie(w, raw)
+	e.Kind, e.Reason = EventLogin, ""
+	s.emit(ctx, *e)
+	return nil
+}
+
+func (s *Service) persistSplitSession(ctx context.Context, sess Session, replace string, e *Event) error {
+	if err := s.sessions.CreateSession(ctx, sess); err != nil {
+		return operationalError(err)
+	}
+	// Recheck after writing so a concurrent disable, revocation or role
+	// removal cannot replace a working browser session.
+	u, err := s.store.Get(ctx, Lookup{ID: sess.UserID})
+	switch {
+	case err != nil:
+		err = mapStoreError(err)
+	case u.Disabled || u.Revision != sess.Revision:
+		e.Reason, err = ReasonChanged, ErrDenied
+	case !s.roleAllowed(u.Role):
+		e.Reason, err = ReasonUnknownRole, ErrDenied
+	case replace != "" && replace != sess.Digest:
+		if _, delErr := s.sessions.DeleteSession(ctx, replace); delErr != nil && !errors.Is(delErr, ErrNotFound) {
+			err = operationalError(delErr)
+		}
+	}
 	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = s.sessions.DeleteSession(cleanup, sess.Digest)
 		return err
 	}
 	e.Role, e.Username = u.Role, u.Username
-	s.setCookie(w, raw)
-	ev := *e
-	ev.Kind, ev.Reason, ev.UserID = EventLogin, "", c.id
-	s.emit(ctx, ev)
 	return nil
 }
 
@@ -211,17 +221,17 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) error {
 	if raw := s.cookieValue(r); raw != "" {
 		uid, err := s.sessions.DeleteSession(r.Context(), digest(raw))
 		if err != nil && !errors.Is(err, ErrNotFound) {
-			return ErrUnavailable
+			return operationalError(err)
 		}
 		if err == nil {
 			var username string
-			if u, uerr := s.store.GetByID(r.Context(), uid); uerr == nil {
+			if u, uerr := s.store.Get(r.Context(), Lookup{ID: uid}); uerr == nil {
 				username = u.Username
 			}
 			emitLogout = &Event{Kind: EventLogout, UserID: uid, Username: username}
 		}
 	}
-	s.setCookie(w, "")
+	s.ClearSessionCookie(w)
 	if emitLogout != nil {
 		s.emit(r.Context(), *emitLogout)
 	}
@@ -238,23 +248,22 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 	now := s.now()
 	var su StoredUser
 	var err error
-	if s.atomic != nil {
-		su, err = s.atomic.AuthenticateSession(ctx, digest(raw), now)
+	if s.auth != nil {
+		su, err = s.auth.AuthenticateSession(ctx, digest(raw), now)
 	} else {
 		sess, serr := s.sessions.GetSession(ctx, digest(raw), now)
 		if serr != nil {
 			return User{}, mapStoreError(serr)
 		}
-		su, err = s.store.GetByID(ctx, sess.UserID)
-		if err == nil && (su.Disabled || su.Revision != sess.Revision) {
+		su, err = s.store.Get(ctx, Lookup{ID: sess.UserID})
+		if err == nil && su.Revision != sess.Revision {
 			return User{}, ErrDenied
 		}
 	}
 	if err != nil {
 		return User{}, mapStoreError(err)
 	}
-	grants := s.roles[su.Role]
-	if grants == nil || (su.Issuer == "" && !s.passwords) {
+	if su.Disabled || !s.roleAllowed(su.Role) || (su.Issuer == "" && !s.passwords) {
 		return User{}, ErrDenied
 	}
 	return User{
@@ -265,41 +274,6 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 		Issuer:   su.Issuer,
 		Subject:  su.Subject,
 		Groups:   slices.Clone(su.Groups),
-		grants:   grants,
+		grants:   s.roles[su.Role],
 	}, nil
-}
-
-// RequireLogin protects a browser route and makes Current available. A
-// request without a valid session gets an error page from Config.Render
-// with status 401, or 503 when storage fails.
-func (s *Service) RequireLogin(next http.Handler) http.Handler { return s.require("", next) }
-
-// Require also checks an exact permission against the current role. A
-// signed-in user without it gets an error page with status 403.
-func (s *Service) Require(action string, next http.Handler) http.Handler {
-	if action == "" {
-		panic("account: empty required action")
-	}
-	return s.require(action, next)
-}
-
-func (s *Service) require(action string, next http.Handler) http.Handler {
-	return s.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, err := s.Authenticate(r)
-		if err != nil || (action != "" && !u.Can(action)) {
-			p := Page{Kind: PageError, Title: "Sign in"}
-			switch p.Status, p.Message = s.refusal(err); {
-			case err == nil:
-				p.Title, p.Status, p.Message = "Forbidden", http.StatusForbidden, "Forbidden"
-			case p.Status == http.StatusUnauthorized:
-				p.Message = "Sign in to continue"
-			}
-			if r.Method == "GET" || r.Method == "HEAD" {
-				p.Next = login.ReturnPath(s.prefix, s.fallback, r.URL.RequestURI())
-			}
-			s.page(w, r, p)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
-	}))
 }

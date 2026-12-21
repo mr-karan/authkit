@@ -1,20 +1,5 @@
 package account
 
-// PageKind names a page passed to Config.Render.
-type PageKind string
-
-// Page kinds. Render a generic page for any kind not listed here.
-const (
-	PageLogin  PageKind = "login"  // sign-in form, also served without Passwords when Render is set
-	PageLogout PageKind = "logout" // sign-out form posting to /auth/logout
-	PageChange PageKind = "change" // change of the signed-in user's password
-	PageForgot PageKind = "forgot" // request for a reset link
-	PageInvite PageKind = "invite" // first password from an invitation link
-	PageReset  PageKind = "reset"  // new password from a reset link
-	PageSend   PageKind = "send"   // invitation form served by InviteHandler
-	PageError  PageKind = "error"  // request refused by Require or RequireLogin
-)
-
 // EventKind names what an Event reports.
 type EventKind string
 

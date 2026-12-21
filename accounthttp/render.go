@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"strings"
 
 	"github.com/mr-karan/authkit/account"
+	"github.com/mr-karan/authkit/login"
 )
 
 // PageKind names a page passed to Config.Render.
@@ -18,7 +20,7 @@ type PageKind string
 // Page kinds. Render a generic page for any kind not listed here.
 const (
 	PageLogin  PageKind = "login"  // sign-in form
-	PageLogout PageKind = "logout" // sign-out form posting to BasePath+"/logout"
+	PageLogout PageKind = "logout" // sign-out form
 	PageChange PageKind = "change" // change of the signed-in user's password
 	PageForgot PageKind = "forgot" // request for a reset link
 	PageInvite PageKind = "invite" // first password from an invitation link
@@ -96,11 +98,11 @@ var page = template.Must(template.New("account").Parse(`<!doctype html>
 <main>
 <h1>{{.Title}}</h1>
 {{if eq .Kind "logout"}}
-<form method="post" action="{{.BasePath}}/logout"><button>{{.Title}}</button></form>
+{{if .Action}}<form method="post" action="{{.Action}}">{{else}}<form method="post">{{end}}<button>{{.Title}}</button></form>
 {{else if and (eq .Kind "login") (not .Passwords)}}
 <p>Password sign-in is not enabled.</p>
 {{else}}
-{{if eq .Kind "send"}}<form method="post">{{else}}<form method="post" action="{{.BasePath}}/{{.Kind}}">{{end}}
+{{if .Action}}<form method="post" action="{{.Action}}">{{else}}<form method="post">{{end}}
 {{if eq .Kind "login"}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
 {{if or (eq .Kind "login") (eq .Kind "send")}}
 <p><label>Username <input required name="username" autocomplete="username"></label></p>
@@ -129,10 +131,29 @@ history.replaceState(null, "", location.pathname);
 {{end}}
 </main></html>`))
 
+type renderedPage struct {
+	Page
+	Action string
+}
+
+func formAction(r *http.Request, p Page) string {
+	if r != nil && r.URL != nil {
+		if path := r.URL.EscapedPath(); path != "" &&
+			!strings.Contains(path, "?") &&
+			login.ReturnPath("/", "", path) == path {
+			return path
+		}
+	}
+	if p.Kind == PageSend {
+		return ""
+	}
+	return p.BasePath + "/" + string(p.Kind)
+}
+
 // DefaultRender writes minimal CSP-protected HTML forms and plain-text error
 // responses. Custom Config.Render functions may delegate unchanged page kinds
 // to DefaultRender.
-func DefaultRender(w http.ResponseWriter, _ *http.Request, p Page) {
+func DefaultRender(w http.ResponseWriter, r *http.Request, p Page) {
 	if p.Status != http.StatusOK {
 		http.Error(w, p.Message, p.Status)
 		return
@@ -141,5 +162,5 @@ func DefaultRender(w http.ResponseWriter, _ *http.Request, p Page) {
 	p.MinPasswordLength = cmp.Or(p.MinPasswordLength, 15)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-"+p.Nonce+"'")
-	_ = page.Execute(w, p)
+	_ = page.Execute(w, renderedPage{Page: p, Action: formAction(r, p)})
 }

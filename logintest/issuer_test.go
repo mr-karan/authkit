@@ -86,4 +86,30 @@ func TestIssuerIdentity(t *testing.T) {
 		}
 		wg.Wait()
 	})
+
+	t.Run("isolated_from_provider_userinfo", func(t *testing.T) {
+		iso := logintest.New(t)
+		iso.Provider.UserInfo = login.UserInfoBestEffort
+		iso.Provider.UserInfoClaims = []string{"team"}
+		iso.SetUserInfo(map[string]any{"sub": "person-1", "team": "global-team"})
+		id := iso.Identity(t, nil, nil)
+		if team, ok := id.ClaimString("team"); ok || team != "" {
+			t.Fatalf("Identity(t, nil, nil) inherited global UserInfo claim team=%q (%v)", team, ok)
+		}
+	})
+
+	t.Run("overlapping_email_skips_userinfo_cleanly", func(t *testing.T) {
+		id := issuer.Identity(t, map[string]any{
+			"sub":            "user-overlap",
+			"email":          "carol@example.org",
+			"email_verified": true,
+		}, map[string]any{
+			"email":          "carol@example.org",
+			"email_verified": true,
+		})
+		email, ok := id.VerifiedEmail()
+		if !ok || email != "carol@example.org" || id.Source("email") != login.IDToken {
+			t.Fatalf("VerifiedEmail() = %q, %v, source=%v", email, ok, id.Source("email"))
+		}
+	})
 }

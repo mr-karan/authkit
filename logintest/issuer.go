@@ -33,6 +33,7 @@ type grant struct {
 	challenge, redirect, client string
 	claims                      map[string]any
 	userInfo                    map[string]any
+	issued                      *string
 }
 
 type memAttempts struct {
@@ -93,7 +94,13 @@ func New(t testing.TB) *Issuer {
 	mux.HandleFunc("GET /keys", i.keys)
 	mux.HandleFunc("GET /userinfo", i.info)
 	i.Server = httptest.NewTLSServer(mux)
-	t.Cleanup(i.Server.Close)
+	t.Cleanup(func() {
+		i.Server.Close()
+		i.mu.Lock()
+		clear(i.codes)
+		clear(i.tokenInfo)
+		i.mu.Unlock()
+	})
 	i.Provider = login.Provider{
 		Key:          "test",
 		Issuer:       i.Server.URL,
@@ -170,10 +177,10 @@ func (i *Issuer) Exchanges() int64 { return i.exchanges.Load() }
 // Overrides may replace any default claim, including nonce, aud, iss and exp.
 func (i *Issuer) Authorize(t testing.TB, location string, overrides map[string]any) string {
 	t.Helper()
-	return i.authorize(t, location, overrides, nil)
+	return i.authorize(t, location, overrides, nil, nil)
 }
 
-func (i *Issuer) authorize(t testing.TB, location string, overrides, userInfo map[string]any) string {
+func (i *Issuer) authorize(t testing.TB, location string, overrides, userInfo map[string]any, issued *string) string {
 	t.Helper()
 	u, err := url.Parse(location)
 	if err != nil {
@@ -202,7 +209,7 @@ func (i *Issuer) authorize(t testing.TB, location string, overrides, userInfo ma
 	maps.Copy(claims, overrides)
 	code := rand.Text()
 	i.mu.Lock()
-	i.codes[code] = grant{q.Get("code_challenge"), q.Get("redirect_uri"), q.Get("client_id"), claims, userInfo}
+	i.codes[code] = grant{q.Get("code_challenge"), q.Get("redirect_uri"), q.Get("client_id"), claims, userInfo, issued}
 	i.mu.Unlock()
 	return i.Provider.CallbackURL + "?" + url.Values{"code": {code}, "state": {q.Get("state")}, "iss": {i.Server.URL}}.Encode()
 }
@@ -225,6 +232,8 @@ func (i *Issuer) Identity(t testing.TB, idClaims, userInfoClaims map[string]any)
 	}
 	slices.Sort(tokenClaims)
 	cfg.Providers[0].TokenClaims = tokenClaims
+	cfg.Providers[0].UserInfo = login.UserInfoOff
+	cfg.Providers[0].UserInfoClaims = nil
 
 	var ui map[string]any
 	if len(userInfoClaims) > 0 {
@@ -259,7 +268,15 @@ func (i *Issuer) Identity(t testing.TB, idClaims, userInfoClaims map[string]any)
 	if err != nil {
 		t.Fatalf("logintest.Identity Begin: %v", err)
 	}
-	cb := i.authorize(t, start.URL, idClaims, ui)
+	var issuedToken string
+	defer func() {
+		i.mu.Lock()
+		if issuedToken != "" {
+			delete(i.tokenInfo, issuedToken)
+		}
+		i.mu.Unlock()
+	}()
+	cb := i.authorize(t, start.URL, idClaims, ui, &issuedToken)
 	u, err := url.Parse(cb)
 	if err != nil {
 		t.Fatalf("logintest.Identity parse callback: %v", err)
@@ -352,6 +369,9 @@ func (i *Issuer) exchange(w http.ResponseWriter, r *http.Request) {
 	if g.userInfo != nil {
 		i.mu.Lock()
 		i.tokenInfo[accessToken] = g.userInfo
+		if g.issued != nil {
+			*g.issued = accessToken
+		}
 		i.mu.Unlock()
 	}
 	respond(w, map[string]any{"access_token": accessToken, "token_type": "Bearer", "id_token": signed})

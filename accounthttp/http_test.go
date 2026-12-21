@@ -489,16 +489,90 @@ func TestDefaultLoginFormActionWithNext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := httptest.NewRequest("GET", origin+"/admin/invite", nil)
+			req := httptest.NewRequest("GET", origin+"/admin/invite?tab=1", nil)
 			req.AddCookie(w.Result().Cookies()[0])
 			w = httptest.NewRecorder()
 			invite.ServeHTTP(w, req)
 			if w.Code != http.StatusOK {
 				t.Fatalf("GET invite got %d", w.Code)
 			}
-			if !strings.Contains(w.Body.String(), `<form method="post">`) {
-				t.Fatalf("PageSend should omit action attribute, got %q", w.Body.String())
+			if !strings.Contains(w.Body.String(), `<form method="post" action="/admin/invite">`) {
+				t.Fatalf("PageSend should post to mounted path, got %q", w.Body.String())
+			}
+			w = submit(ctx, invite, "/admin/invite", "username=bob&email=bob@example.org", req.Cookies()[0])
+			if w.Code != http.StatusCreated {
+				t.Fatalf("POST invite got %d", w.Code)
 			}
 		})
+	}
+}
+
+func TestIndividuallyMountedHandlersPreserveAction(t *testing.T) {
+	a := accounts(t, account.Config{
+		Passwords: true,
+		Roles:     map[string][]string{"member": {"view"}},
+		Mailer:    mailFunc(func(context.Context, account.Message) error { return nil }),
+	})
+	ctx := t.Context()
+	if _, err := a.CreateLocal(ctx, "alice", "alice@example.org", "member", "synthetic-password"); err != nil {
+		t.Fatal(err)
+	}
+	s := web(t, Config{Accounts: a})
+
+	cases := []struct {
+		kind  PageKind
+		mount string
+		query string
+		auth  bool
+	}{
+		{kind: PageLogin, mount: "/custom-login", query: "?next=/reports"},
+		{kind: PageChange, mount: "/custom-change", auth: true},
+		{kind: PageForgot, mount: "/custom-forgot", query: "?x=1"},
+		{kind: PageInvite, mount: "/custom-invite"},
+		{kind: PageReset, mount: "/custom-reset"},
+		{kind: PageLogout, mount: "/custom-logout"},
+	}
+	mux := http.NewServeMux()
+	for _, tc := range cases {
+		h, err := s.Handler(tc.kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux.Handle(tc.mount, h)
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", origin+"/custom-login?next=/reports", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `<form method="post" action="/custom-login">`) {
+		t.Fatalf("custom login GET got %d, body %q", w.Code, w.Body.String())
+	}
+	w = submit(ctx, mux, "/custom-login", "username=alice&password=synthetic-password&next=/reports", nil)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/reports" || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("custom login POST got %d, location %q", w.Code, w.Header().Get("Location"))
+	}
+	ck := w.Result().Cookies()[0]
+
+	for _, tc := range cases[1:] {
+		req := httptest.NewRequest("GET", origin+tc.mount+tc.query, nil)
+		if tc.auth {
+			req.AddCookie(ck)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		wantForm := `<form method="post" action="` + tc.mount + `">`
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), wantForm) {
+			t.Fatalf("%s at %s got %d, missing %q in %q", tc.kind, tc.mount, w.Code, wantForm, w.Body.String())
+		}
+	}
+
+	w = httptest.NewRecorder()
+	DefaultRender(w, nil, Page{Kind: PageSend, Status: http.StatusOK})
+	if !strings.Contains(w.Body.String(), `<form method="post">`) {
+		t.Fatalf("nil-request PageSend should omit action, got %q", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	DefaultRender(w, nil, Page{Kind: PageLogout, BasePath: "/auth", Status: http.StatusOK})
+	if !strings.Contains(w.Body.String(), `<form method="post" action="/auth/logout">`) {
+		t.Fatalf("nil-request PageLogout should fall back to /auth/logout, got %q", w.Body.String())
 	}
 }

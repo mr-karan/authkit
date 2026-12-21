@@ -1,57 +1,108 @@
 # Storing accounts and pending logins
 
-All storage implementations live under `store/`:
+All storage implementations live under `store/`.
 
 | Package | Backends | Migrations |
 | --- | --- | --- |
-| [`store/memory`](../store/memory) | In-memory accounts, standalone sessions (`memory.NewSessions()`), links and OIDC attempts | None |
-| [`store/sqlite`](../store/sqlite) | SQLite 3.35+ accounts, sessions, links and OIDC attempts | `sqlite.AccountMigrations`, `sqlite.AttemptMigrations` |
-| [`store/postgres`](../store/postgres) | PostgreSQL accounts, sessions, links and OIDC attempts | `postgres.AccountMigrations`, `postgres.AttemptMigrations` |
-| [`store/storetest`](../store/storetest) | Conformance suites (`TestAccounts`, `TestSessions`, `TestAttempts`) | — |
+| [`store/memory`](../store/memory) | In-memory accounts with sessions, standalone sessions, and OIDC attempts | None |
+| [`store/sqlite`](../store/sqlite) | SQLite 3.35+ accounts with sessions, and OIDC attempts | `sqlite.AccountMigrations()`, `sqlite.AttemptMigrations()` |
+| [`store/postgres`](../store/postgres) | PostgreSQL accounts with sessions, and OIDC attempts | `postgres.AccountMigrations()`, `postgres.AttemptMigrations()` |
+| [`store/storetest`](../store/storetest) | Conformance suites `TestAccounts`, `TestSessions`, and `TestAttempts` | None |
+
+The SQL files under `store/sqlite/migrations` and `store/postgres/migrations` are byte-for-byte identical to the `v0.3.0` files. A deployment that ran the `v0.3.0` steps needs no schema change.
 
 ## Pending OIDC logins
 
-Each start saves a **five-minute attempt** (configurable via `login.Config.AttemptLifetime`). The browser receives a random binding cookie. The store holds the PKCE verifier, nonce, return path, callback URL, configuration fingerprint and expiry. Its key is a digest bound to the app, provider, state and browser. A matching callback consumes the record **before** talking to the token endpoint.
+Each start saves an attempt that lives for five minutes. Change the lifetime with `login.Config.AttemptLifetime`. The browser receives a random binding cookie. The store holds the PKCE verifier, nonce, return path, callback URL, configuration fingerprint, and expiry. The record key is a digest bound to the app, provider, state, and browser. A matching callback consumes the record before the client calls the token endpoint.
 
-This store has no user accounts or authenticated sessions. Treat its data as sensitive. Restrict database access, keep SQL bind values out of logs and avoid sensitive data in return paths.
+This store has no user accounts or authenticated sessions. Treat its data as sensitive. Restrict database access, keep SQL bind values out of logs, and keep sensitive data out of return paths.
 
 ### Choose an attempt store
 
 | Deployment | Constructor | Lifetime |
 | --- | --- | --- |
-| One process, ephemeral | `memory.NewAttempts(1000)` | Pending logins disappear on restart |
-| One host, durable | `sqlite.NewAttempts(db, 1000)` | Persists in a local SQLite file |
-| Multiple replicas | `postgres.NewAttempts(db, 1000)` | Any replica can finish a login |
+| One process, ephemeral | `memory.NewAttempts(1000)` | Pending logins disappear on restart. |
+| One host, durable | `sqlite.NewAttempts(sqlite.AttemptsConfig{DB: db, Capacity: 1000})` | Pending logins persist in a local SQLite file. |
+| Several replicas | `postgres.NewAttempts(postgres.AttemptsConfig{DB: db, Capacity: 1000})` | Any replica can finish a login. |
 
-All constructors return a store and an error. Pass the result to `login.New(ctx, cfg, store)`. The capacity must be positive. Size it for the maximum number of unfinished sign-ins, including abandoned ones. At capacity a start fails with `store_full`. Existing logins can still finish.
+Every constructor returns a store and an error. Put the store in `login.Config.Store` and call `login.New(ctx, cfg)`. The capacity must be positive. Size it for the largest number of unfinished sign-ins, including abandoned ones. At capacity, a start fails with `login.ReasonStoreFull`. Existing logins can still finish.
 
-The memory store removes expired entries during writes and has no goroutine to stop. For SQL, the app owns the `*sql.DB`, driver, schema and cleanup schedule.
+The memory store removes expired entries during writes and starts no goroutines. For SQL, the app owns the `*sql.DB`, the driver, the schema, and the cleanup schedule.
 
 ### Install the SQL attempt schema
 
-Copy the matching SQL into a reviewed application migration and apply it once before enabling login. The same SQL is embedded as `sqlite.AttemptMigrations` or `postgres.AttemptMigrations`. Constructors neither run nor validate migrations.
+Copy the matching SQL into a reviewed application migration. Apply it once before you enable login. `sqlite.AttemptMigrations()` and `postgres.AttemptMigrations()` return a copy of the same SQL. Constructors never run or check migrations.
 
-- **[SQLite](../store/sqlite/migrations/attempt/0001_initial.sql)** requires SQLite 3.35+ for `DELETE … RETURNING`. Use a file-backed database. Set a bounded busy timeout on every connection. The tests use `modernc.org/sqlite` with `file:auth.db?_pragma=busy_timeout(5000)`. Writes acquire the lock with `BEGIN IMMEDIATE`.
-- **[PostgreSQL](../store/postgres/migrations/attempt/0001_initial.sql)** works with `database/sql`, including `github.com/jackc/pgx/v5/stdlib`. Make the tables visible on every pooled connection. Keep the single `oidc_attempt_guard` row. Starts lock it to serialize cleanup, capacity checks and insertion. Callbacks consume attempts with one conditional delete on the primary.
+- **[SQLite](../store/sqlite/migrations/attempt/0001_initial.sql)** requires SQLite 3.35+ for `DELETE ... RETURNING`. Use a file-backed database. Set a bounded busy timeout on every connection. The tests use `modernc.org/sqlite` with `file:auth.db?_pragma=busy_timeout(5000)`. Writes take the lock with `BEGIN IMMEDIATE`.
+- **[PostgreSQL](../store/postgres/migrations/attempt/0001_initial.sql)** works with `database/sql`, including `github.com/jackc/pgx/v5/stdlib`. Make the tables visible on every pooled connection. Keep the single `oidc_attempt_guard` row. Each start locks it, so cleanup, the capacity check, and the insert run one at a time. A callback consumes its attempt with one conditional delete on the primary.
 
 ```go
-store, err := postgres.NewAttempts(db, 1000)
+attempts, err := postgres.NewAttempts(postgres.AttemptsConfig{DB: db, Capacity: 1000})
 if err != nil {
-    return nil, err
+	return nil, err
 }
-return login.New(ctx, cfg, store)
+cfg.Store = attempts
+return login.New(ctx, cfg)
 ```
 
 ### Operations
 
-- Use one capacity and consistent provider configuration across replicas. Keep clocks synchronized. A configuration change can invalidate in-flight attempts. Offer a fresh sign-in on `config_changed`.
-- All stores reject expired attempts even if cleanup has not run. Starts reclaim expired space. To remove old SQL records during quiet periods, call `removed, err := store.Purge(ctx, time.Now())` from an existing scheduled job, for example every five minutes. Monitor errors and counts without recording row values.
-- Rate-limit starts at the application or trusted edge. Four pending cookies per browser (configurable via `login.Config.MaxPending`) provide a usability limit. The hard store cap protects against clients that omit cookies.
-- During a rollout or rollback, keep the old callback and store available for outstanding attempts or have users restart sign-in. Retire unused tables through your own migration process.
+- Use one capacity and the same provider configuration on every replica. Keep clocks synchronized. A configuration change can invalidate attempts in flight. Offer a fresh sign-in on `login.ReasonConfigChanged`.
+- Every store rejects an expired attempt, even before cleanup runs. Starts reclaim expired space. To remove old SQL records during quiet periods, call `removed, err := attempts.Purge(ctx, time.Now())` from an existing scheduled job, for example every five minutes. Monitor errors and counts without recording row values.
+- Limit starts at the application or the trusted edge. `login.Config.MaxPending` caps pending cookies per browser, 4 by default, as a usability limit. The store capacity protects against clients that omit cookies.
+- During a rollout or rollback, keep the old callback and store available for outstanding attempts, or have users restart sign-in. Retire unused tables through your own migration process.
+
+## Accounts and sessions
+
+`sqlite.NewAccounts` and `postgres.NewAccounts` take an `AccountsConfig`. `DB` is required. `ReadDB` optionally serves reads outside transactions, such as session checks, `LookupID`, and `List`. It must see committed writes at once. Never point it at an asynchronous replica, because a revoked session would stay valid until the replica catches up.
+
+```go
+accounts, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db, ReadDB: readDB})
+if err != nil {
+	return err
+}
+```
+
+`sqlite.AccountMigrations()` and `postgres.AccountMigrations()` return a copy of the ordered account steps. Apply each step once, in order, and record the count. See [apply migrations](cookbook/operations.md#apply-migrations). `sqlite.AccountsReady(ctx, db)` and `postgres.AccountsReady(ctx, db)` report whether the current steps ran. They check that `authkit_users`, with the step 2 `oidc_groups` column, and `authkit_sessions` exist as real tables. On PostgreSQL the tables must resolve through `search_path` to persistent regular or partitioned tables. Call one of them at startup to refuse to serve with an old schema.
+
+`memory.NewAccounts()` keeps accounts and sessions in one process under one lock. It indexes accounts by username, email, OIDC identity, and link digest, so each `Get` is one map lookup. `Tx` holds the lock for the whole callback and records an undo step for each write. When the callback returns an error or panics, `Tx` replays the undo steps in reverse order, so no partial write survives. `memory.NewSessions()` is a standalone `account.SessionStore` with no user table.
 
 ## Writing another store
 
-- For pending logins, implement [`login.AttemptStore`](../login/login.go). Reject duplicate live keys, return `login.ErrFull` on capacity exhaustion, and distinguish a missing attempt from a storage error. A successful `Take` must atomically remove and return the matching live record. Exactly one caller may win across processes. Expiry equal to `now` counts as expired.
-- For accounts, implement [`account.Store`](../account/store.go) and optionally [`account.SessionStore`](../account/store.go) (with expiry-only `PurgeSessions`) and [`account.LinkStore`](../account/store.go) (on `Store` itself, required when `Mailer` is set). Stores backing both accounts and sessions may also implement `AtomicSessionStore` for single-query reads, atomic session rotation, and revision-aware `PurgeStaleSessions`. SQL `SessionStore` implementations require pairing with their own `Store` because `authkit_sessions` references `authkit_users`. Use `sqlite.AccountsReady(ctx, db)` or `postgres.AccountsReady(ctx, db)` to check whether `AccountMigrations` have been applied.
+### Pending logins
 
-Run [`storetest.TestAccounts`](../store/storetest/accounts.go), [`storetest.TestSessions`](../store/storetest/accounts.go) (for standalone session stores) and [`storetest.TestAttempts`](../store/storetest/attempts.go) against separate connections so a process-local mutex cannot mask races.
+Implement [`login.AttemptStore`](../login/login.go). `Put` rejects a duplicate live key and returns `login.ErrFull` when the store is full. `Take` tells a missing attempt apart from a storage error. A successful `Take` removes and returns the matching live record in one atomic step. Exactly one caller may win across processes. An expiry equal to `now` counts as expired.
+
+### Accounts
+
+Implement [`account.Store`](../account/store.go). It has three methods.
+
+```go
+type Store interface {
+	Get(ctx context.Context, by Lookup) (StoredUser, error)
+	List(ctx context.Context) ([]StoredUser, error)
+	Tx(ctx context.Context, fn func(AccountTx) error) error
+}
+```
+
+- `Get` takes an `account.Lookup` with exactly one key: `ID`, `Username`, `Email`, `Issuer` together with `Subject`, or `LinkDigest`. It rejects an empty, incomplete, or ambiguous lookup. It returns `account.ErrNotFound` for a missing row.
+- `List` returns independent copies ordered by username.
+- `Tx` runs `fn` with exclusive access to the accounts it reads for update. It commits only when `fn` returns nil. On an error it rolls back every write and returns the error. Two concurrent transactions must never lose an update or redeem one link twice.
+- `account.AccountTx` is valid only inside the callback. It has `Get`, `Create`, `Update`, `Delete`, and `PurgeLinks`. `Update` replaces the whole `StoredUser` by ID, including `Link` and `ResetAfter`. `Create` and `Update` return `account.ErrConflict` for a taken username, email, or OIDC identity.
+
+`account.Service` builds every account change on `Tx`. A store holds no business rules, so link redemption, revision checks, and role checks stay in `account`.
+
+### Sessions
+
+Sessions need an [`account.SessionStore`](../account/store.go). Either `account.Config.Store` implements it, or you set `account.Config.Sessions` to a separate store. A set `Sessions` is always treated as separate, even when it points at the same backend as `Store`. `GetSession` returns `account.ErrNotFound` for a missing or expired session. `PurgeSessions` removes only expired sessions.
+
+A store that keeps accounts and sessions together can implement two optional interfaces. `Service` uses them only when `Config.Sessions` is nil.
+
+- `account.SessionTx` extends the `AccountTx` value passed to `Tx`. Session writes then share the account transaction, so a sign-in rotates the session in the same commit as the account read. Its `PurgeStaleSessions` also removes sessions of deleted accounts and sessions with a stale revision.
+- `account.SessionAuthenticator` on the store resolves a live session and its enabled account with a matching revision in one read.
+
+Without them, `Service` uses separate reads and writes and checks the account revision after it creates a session. The SQL `authkit_sessions` table references `authkit_users`, so a SQL session store must share a database with its account store. `memory.Accounts`, `sqlite.Accounts`, and `postgres.Accounts` implement both optional interfaces.
+
+### Conformance suites
+
+Run [`storetest.TestAccounts`](../store/storetest/accounts.go) on an account store. It checks the `Store` and `AccountTx` contract, including rollback of every write when the callback returns an error and when it panics. It also checks `SessionStore`, `SessionTx`, and `SessionAuthenticator` when the store implements them. Pass a factory that returns an isolated, empty store per subtest. Run [`storetest.TestSessions`](../store/storetest/accounts.go) on a standalone session store. Run [`storetest.TestAttempts`](../store/storetest/attempts.go) on an attempt store, with two handles on separate connections to one backend, so a process-local mutex cannot hide a race.

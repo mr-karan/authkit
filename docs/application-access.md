@@ -1,4 +1,4 @@
-# Example · Protect a report after sign-in
+# Protect a report after sign-in
 
 This example belongs in a Go application. It shows the checks that remain after authkit returns an identity. The example assumes the app has authenticated the current request, checked that the account is active, and derived a credential limit from a valid session or token.
 
@@ -8,43 +8,43 @@ A report belongs to a workspace. Viewers can read it. Editors can also change it
 type action string
 
 const (
-    readReport action = "report.read"
-    editReport action = "report.edit"
+	readReport action = "report.read"
+	editReport action = "report.edit"
 )
 
 var roleGrants = map[string]map[action]bool{
-    "viewer": {readReport: true},
-    "editor": {readReport: true, editReport: true},
+	"viewer": {readReport: true},
+	"editor": {readReport: true, editReport: true},
 }
 
 type actor struct {
-    userID string
-    limit  map[action]bool
+	userID string
+	limit  map[action]bool
 }
 
 type reportAccess interface {
-    RoleForReport(ctx context.Context, userID, reportID string) (string, error)
+	RoleForReport(ctx context.Context, userID, reportID string) (string, error)
 }
 
 type authorizedReport struct {
-    id string
-    op action
+	id string
+	op action
 }
 
 var errDenied = errors.New("report access denied")
 
 func authorizeReport(ctx context.Context, db reportAccess, who actor, id string, op action) (authorizedReport, error) {
-    if who.userID == "" || id == "" || !who.limit[op] {
-        return authorizedReport{}, errDenied
-    }
-    role, err := db.RoleForReport(ctx, who.userID, id)
-    if err != nil {
-        return authorizedReport{}, err
-    }
-    if !roleGrants[role][op] {
-        return authorizedReport{}, errDenied
-    }
-    return authorizedReport{id: id, op: op}, nil
+	if who.userID == "" || id == "" || !who.limit[op] {
+		return authorizedReport{}, errDenied
+	}
+	role, err := db.RoleForReport(ctx, who.userID, id)
+	if err != nil {
+		return authorizedReport{}, err
+	}
+	if !roleGrants[role][op] {
+		return authorizedReport{}, errDenied
+	}
+	return authorizedReport{id: id, op: op}, nil
 }
 ```
 

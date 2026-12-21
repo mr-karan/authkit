@@ -1,4 +1,4 @@
-// Package sqlite implements authkit account, session, link, and attempt stores
+// Package sqlite implements authkit account, session, and attempt stores
 // backed by SQLite 3.35 or later. Callers own the *sql.DB, driver, connection
 // pool, and migration execution.
 package sqlite

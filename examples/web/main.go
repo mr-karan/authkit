@@ -75,13 +75,12 @@ func handler(ctx context.Context, cfg login.Config, allowed string) (http.Handle
 		return nil
 	}
 	failed := func(w http.ResponseWriter, r *http.Request, err error) {
-		var f *login.Failure
 		switch {
 		case errors.Is(err, denied):
 			http.Error(w, "Account not admitted", http.StatusForbidden)
-		case errors.As(err, &f) && f.Kind == login.Denied:
+		case errors.Is(err, login.ErrDenied):
 			http.Error(w, "Start sign-in again", http.StatusBadRequest)
-		case errors.As(err, &f) && f.Kind == login.Limited:
+		case errors.Is(err, login.ErrLimited):
 			http.Error(w, "Finish a pending sign-in or wait five minutes", http.StatusTooManyRequests)
 		default:
 			http.Error(w, "Sign-in unavailable", http.StatusServiceUnavailable)

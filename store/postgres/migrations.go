@@ -1,4 +1,4 @@
-// Package postgres implements authkit account, session, link, and attempt
+// Package postgres implements authkit account, session, and attempt
 // stores backed by PostgreSQL. Callers own the *sql.DB, driver, connection
 // pool, and migration execution.
 package postgres

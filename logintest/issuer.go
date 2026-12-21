@@ -1,5 +1,8 @@
 // Package logintest provides a loopback TLS identity provider for application
-// integration tests. It signs synthetic identities and must only be used in tests.
+// integration tests. Start an issuer with New, drive browser redirects through
+// Authorize, or build a verified identity for admission unit tests with
+// Identity. Use SetAlgorithm and Rotate to test signing algorithms and key
+// rotation. It signs synthetic identities and must only be used in tests.
 package logintest
 
 import (

@@ -1,7 +1,7 @@
 # authkit
 
 [![Test](https://github.com/mr-karan/authkit/actions/workflows/test.yml/badge.svg)](https://github.com/mr-karan/authkit/actions/workflows/test.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/mr-karan/authkit/login.svg)](https://pkg.go.dev/github.com/mr-karan/authkit/login)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mr-karan/authkit.svg)](https://pkg.go.dev/github.com/mr-karan/authkit)
 [![Go 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8)](go.mod)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -288,7 +288,7 @@ The account service creates the account on the first sign-in. At each later sign
 | --- | --- |
 | [`login`](login) | Provider configuration, the OIDC authorization code flow with PKCE, verified claims, and typed `*login.Failure` errors. |
 | [`loginhttp`](loginhttp) | `net/http` handlers, an optional start limiter, and direct `Begin` and `Finish` calls. |
-| [`logintest`](logintest) | A loopback TLS identity provider for integration tests, with PKCE, UserInfo, and key rotation. |
+| [`logintest`](logintest) | A loopback TLS identity provider for integration tests, with PKCE, UserInfo, key rotation, and `Issuer.Identity`. |
 | [`account`](account) | Local and OIDC accounts, invitations, password resets, browser sessions, global roles, an Argon2id hasher, and audit events. It defines the `Store`, `AccountTx`, `SessionStore`, `SessionTx`, and `SessionAuthenticator` interfaces. |
 | [`accounthttp`](accounthttp) | Browser forms, routes, `Require` and `RequireLogin` guards, the invitation form, per-client and per-username limits, and the reset mail worker. |
 | [`accountcli`](accountcli) | Account commands (`add`, `passwd`, `role`, `disable`, `list`, and more) to mount as a subcommand of your app. |

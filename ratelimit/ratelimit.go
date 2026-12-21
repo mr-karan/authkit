@@ -1,5 +1,5 @@
 // Package ratelimit provides a small rate-limiting interface and an in-memory
-// fixed-window default used by account and loginhttp.
+// fixed-window default used by accounthttp and loginhttp.
 package ratelimit
 
 import (

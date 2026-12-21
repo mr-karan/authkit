@@ -1,4 +1,4 @@
-// Package sqlstore contains SQL account, session, link, and attempt logic
+// Package sqlstore contains SQL account, session, and attempt logic
 // shared by store/sqlite and store/postgres.
 package sqlstore
 

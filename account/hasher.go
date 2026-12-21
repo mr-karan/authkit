@@ -117,8 +117,6 @@ func NewArgon2id(cfg Argon2idConfig) (*Argon2id, error) {
 	}, nil
 }
 
-// acquire takes a hashing slot, waiting in the bounded queue when all slots
-// are busy. Callers release the slot with release.
 func (a *Argon2id) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -180,7 +178,6 @@ func (a *Argon2id) Verify(ctx context.Context, password, encodedHash string) (bo
 	return subtle.ConstantTimeCompare(got, key) == 1, nil
 }
 
-// decode parses a canonical PHC string and checks it against a's bounds.
 func (a *Argon2id) decode(encoded string) (p argon2Params, salt, key []byte, ok bool) {
 	if len(encoded) > a.maxEncodedLen {
 		return p, nil, nil, false
@@ -207,7 +204,6 @@ func (a *Argon2id) decode(encoded string) (p argon2Params, salt, key []byte, ok 
 	return p, salt, key, true
 }
 
-// parsePHCParams parses exactly "m=M,t=T,p=P" with canonical decimals.
 func parsePHCParams(s string) (m, t uint32, p uint8, ok bool) {
 	f := strings.Split(s, ",")
 	if len(f) != 3 {
@@ -227,8 +223,7 @@ func parsePHCField(s, name string, bits int) (uint64, bool) {
 	return parseCanonicalUint(digits, bits)
 }
 
-// decodePHCBase64 decodes unpadded standard base64 with zero trailing bits.
-// The length check rejects the CR and LF bytes the decoder skips.
+// Go's base64 decoder skips CR and LF; the length check rejects them.
 func decodePHCBase64(s string) ([]byte, bool) {
 	b, err := phcBase64.DecodeString(s)
 	return b, err == nil && len(s) == phcBase64.EncodedLen(len(b))

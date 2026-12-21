@@ -60,9 +60,9 @@ func (s *Service) setCookie(w http.ResponseWriter, raw string) {
 // and OPTIONS pass. Every other method needs exactly one Origin header equal
 // to Config.Origin and must pass http.CrossOriginProtection, which refuses a
 // cross-site or same-site Sec-Fetch-Site. Refused requests get 403. Protect
-// also sets Cache-Control: no-store and Referrer-Policy: same-origin. The
-// account routes, Require and RequireLogin already use it. Wrap your own
-// state-changing handlers that rely on Authenticate in it, and keep GET
+// also sets Cache-Control: no-store and Referrer-Policy: same-origin.
+// accounthttp.Web.Routes, Require, and RequireLogin already use it. Wrap your
+// own state-changing handlers that rely on Authenticate in it, and keep GET
 // handlers free of side effects.
 func (s *Service) Protect(next http.Handler) http.Handler {
 	guarded := s.cop.Handler(next)
@@ -114,8 +114,6 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 	return err
 }
 
-// start resolves the account and rotates the browser session together when
-// the transaction supports SessionTx. No cookie or success event escapes a rollback.
 func (s *Service) start(w http.ResponseWriter, r *http.Request, e *Event, resolve func(AccountTx) (StoredUser, EventKind, error)) error {
 	ctx := r.Context()
 	raw := token()
@@ -154,7 +152,6 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request, e *Event, resolv
 			}
 			return nil
 		})
-		// Another admission may have created this exact identity first.
 		if attempt == 0 && change == EventCreated && errors.Is(err, ErrConflict) {
 			continue
 		}
@@ -190,21 +187,7 @@ func (s *Service) persistSplitSession(ctx context.Context, sess Session, replace
 	if err := s.sessions.CreateSession(ctx, sess); err != nil {
 		return operationalError(err)
 	}
-	// Recheck after writing so a concurrent disable, revocation or role
-	// removal cannot replace a working browser session.
-	u, err := s.store.Get(ctx, Lookup{ID: sess.UserID})
-	switch {
-	case err != nil:
-		err = mapStoreError(err)
-	case u.Disabled || u.Revision != sess.Revision:
-		e.Reason, err = ReasonChanged, ErrDenied
-	case !s.roleAllowed(u.Role):
-		e.Reason, err = ReasonUnknownRole, ErrDenied
-	case replace != "" && replace != sess.Digest:
-		if _, delErr := s.sessions.DeleteSession(ctx, replace); delErr != nil && !errors.Is(delErr, ErrNotFound) {
-			err = operationalError(delErr)
-		}
-	}
+	u, err := s.recheckSplitSession(ctx, sess, replace, e)
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
@@ -213,6 +196,25 @@ func (s *Service) persistSplitSession(ctx context.Context, sess Session, replace
 	}
 	e.Role, e.Username = u.Role, u.Username
 	return nil
+}
+
+func (s *Service) recheckSplitSession(ctx context.Context, sess Session, replace string, e *Event) (StoredUser, error) {
+	u, err := s.store.Get(ctx, Lookup{ID: sess.UserID})
+	switch {
+	case err != nil:
+		return StoredUser{}, mapStoreError(err)
+	case u.Disabled || u.Revision != sess.Revision:
+		e.Reason = ReasonChanged
+		return StoredUser{}, ErrDenied
+	case !s.roleAllowed(u.Role):
+		e.Reason = ReasonUnknownRole
+		return StoredUser{}, ErrDenied
+	case replace != "" && replace != sess.Digest:
+		if _, delErr := s.sessions.DeleteSession(ctx, replace); delErr != nil && !errors.Is(delErr, ErrNotFound) {
+			return StoredUser{}, operationalError(delErr)
+		}
+	}
+	return u, nil
 }
 
 // Logout invalidates the presented session. Call only after CSRF checks.

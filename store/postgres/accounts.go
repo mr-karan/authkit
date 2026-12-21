@@ -13,7 +13,7 @@ import (
 var dialect = sqlstore.Dialect{
 	Name:              "postgres",
 	WithWriteTx:       beginTx,
-	LockRow:           " FOR UPDATE",
+	ForUpdate:         true,
 	IsUniqueViolation: isUniqueViolation,
 	LockAttempts:      lockAttempts,
 }

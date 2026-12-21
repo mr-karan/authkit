@@ -114,7 +114,6 @@ func TestRender(t *testing.T) {
 			t.Fatalf("%s guard: %d %+v", c.method, w.Code, p)
 		}
 	}
-	// Verify 403 when authenticated user lacks a configured action.
 	sAdmin, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "test", Passwords: true,
 		Roles: map[string][]string{"member": {"view"}, "admin": {"view", "edit"}},

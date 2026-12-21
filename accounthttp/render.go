@@ -17,8 +17,8 @@ type PageKind string
 
 // Page kinds. Render a generic page for any kind not listed here.
 const (
-	PageLogin  PageKind = "login"  // sign-in form, also served without Passwords when Render is set
-	PageLogout PageKind = "logout" // sign-out form posting to /auth/logout
+	PageLogin  PageKind = "login"  // sign-in form
+	PageLogout PageKind = "logout" // sign-out form posting to BasePath+"/logout"
 	PageChange PageKind = "change" // change of the signed-in user's password
 	PageForgot PageKind = "forgot" // request for a reset link
 	PageInvite PageKind = "invite" // first password from an invitation link
@@ -61,7 +61,6 @@ type Page struct {
 	Passwords, Recovery bool
 }
 
-// refusal maps an error from an account method to a status and a generic text.
 func (s *Web) refusal(err error) (int, string) {
 	switch {
 	case errors.Is(err, account.ErrDenied):
@@ -73,7 +72,6 @@ func (s *Web) refusal(err error) (int, string) {
 	}
 }
 
-// page fills the fields every page shares and hands it to the renderer.
 func (s *Web) page(w http.ResponseWriter, r *http.Request, p Page) {
 	var nonce [32]byte
 	rand.Read(nonce[:])

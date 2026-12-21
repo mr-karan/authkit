@@ -201,8 +201,6 @@ func (a *Accounts) validate(u *account.StoredUser) error {
 	return nil
 }
 
-// Stored rows are immutable. Swapping the old and new rows reverses the
-// change to both the primary table and all four indexes.
 func (a *Accounts) replace(old, next *account.StoredUser) {
 	if old != nil {
 		delete(a.users, old.ID)

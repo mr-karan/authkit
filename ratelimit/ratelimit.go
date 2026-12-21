@@ -29,10 +29,9 @@ type MemoryConfig struct {
 }
 
 const (
-	numShards      = 64
-	defaultMaxKeys = 8192
-	// purgeBudget caps the expired entries one Allow call reclaims.
-	purgeBudget = 4
+	numShards        = 64
+	defaultMaxKeys   = 8192
+	maxPurgePerAllow = 4
 )
 
 var errInvalid = errors.New("ratelimit: limit and window must be positive")
@@ -97,7 +96,6 @@ func (m *Memory) Allow(ctx context.Context, key string, limit int, window time.D
 		} else if e = s.active.head; e != nil {
 			s.remove(e)
 		} else {
-			// Every key here is throttled and, as purge found none expired, live.
 			return false, max(s.throttled[0].reset.Sub(now), time.Millisecond), nil
 		}
 		*e = entry{key: key, reset: now.Add(window), heapIndex: -1}
@@ -115,29 +113,25 @@ func (m *Memory) Allow(ctx context.Context, key string, limit int, window time.D
 	return true, 0, nil
 }
 
-// entry is one key's window. It sits in exactly one of its shard's active list
-// or throttled heap.
 type entry struct {
 	key        string
 	count      int
 	reset      time.Time
 	prev, next *entry
-	heapIndex  int // position in the throttled heap, -1 while active
+	heapIndex  int
 }
 
+func (e *entry) throttled() bool { return e.heapIndex >= 0 }
+
 type shard struct {
-	mu      sync.Mutex
-	entries map[string]*entry
-	// active holds keys below their limit, oldest first. These are the only
-	// entries evicted for room.
-	active list
-	// throttled holds keys that reached their limit, soonest reset first.
+	mu        sync.Mutex
+	entries   map[string]*entry
+	active    list
 	throttled resetHeap
 }
 
-// purge reclaims expired entries from the front of both orders.
 func (s *shard) purge(now time.Time) {
-	for range purgeBudget {
+	for range maxPurgePerAllow {
 		switch {
 		case len(s.throttled) > 0 && !now.Before(s.throttled[0].reset):
 			s.remove(s.throttled[0])
@@ -151,7 +145,7 @@ func (s *shard) purge(now time.Time) {
 
 func (s *shard) remove(e *entry) {
 	delete(s.entries, e.key)
-	if e.heapIndex >= 0 {
+	if e.throttled() {
 		heap.Remove(&s.throttled, e.heapIndex)
 	} else {
 		s.active.remove(e)
@@ -159,7 +153,7 @@ func (s *shard) remove(e *entry) {
 }
 
 func (s *shard) throttle(e *entry) {
-	if e.heapIndex >= 0 {
+	if e.throttled() {
 		return
 	}
 	s.active.remove(e)
@@ -192,7 +186,6 @@ func (l *list) remove(e *entry) {
 	e.prev, e.next = nil, nil
 }
 
-// resetHeap is a min-heap of entries by reset time for container/heap.
 type resetHeap []*entry
 
 func (h resetHeap) Len() int           { return len(h) }

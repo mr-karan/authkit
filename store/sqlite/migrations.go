@@ -24,8 +24,8 @@ var (
 // AccountMigrations returns a copy of the ordered account schema steps.
 // Apply each step once in its own transaction and record how many steps ran.
 // Later releases only append steps. SQLite step 2 rebuilds authkit_users.
-// Read its header comments and the operations guide before applying it to a
-// populated table.
+// Read its header comments and docs/cookbook/operations.md#apply-migrations
+// before applying it to a populated table.
 func AccountMigrations() []string { return slices.Clone(accountMigrations) }
 
 // AttemptMigrations returns a copy of the ordered pending login schema steps.

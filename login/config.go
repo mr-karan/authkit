@@ -332,7 +332,6 @@ func (p *provider) ready(ctx context.Context) (*discoveredState, error) {
 	if in == nil {
 		in = &discoveryAttempt{done: make(chan struct{})}
 		p.inflight = in
-		// The provider timeout bounds discovery even if every caller leaves.
 		go p.runDiscovery(context.WithoutCancel(ctx), in)
 	}
 	p.discoverMu.Unlock()

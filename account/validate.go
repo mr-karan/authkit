@@ -81,14 +81,11 @@ func ParseOrigin(raw string) (origin string, development bool, err error) {
 	}
 }
 
-// validPort reports whether s is a canonical decimal port in 1..65535.
 func validPort(s string) bool {
 	n, ok := parseCanonicalUint(s, 16)
 	return ok && n > 0
 }
 
-// parseCanonicalUint parses s as an unsigned decimal that fits in bits and
-// has no sign, leading zero, or surrounding whitespace.
 func parseCanonicalUint(s string, bits int) (uint64, bool) {
 	n, err := strconv.ParseUint(s, 10, bits)
 	return n, err == nil && strconv.FormatUint(n, 10) == s

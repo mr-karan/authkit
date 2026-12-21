@@ -149,8 +149,6 @@ func TestMemoryFloodCannotLockOutNewKey(t *testing.T) {
 	}
 }
 
-// A full limiter makes room by dropping its oldest keys, so a recent key keeps
-// its count through a burst of newer ones.
 func TestMemoryEvictsOldestKeyFirst(t *testing.T) {
 	lim := newMemory(t, ratelimit.MemoryConfig{Now: func() time.Time { return epoch }})
 	flood(t, lim, floodSize, 5, time.Minute)
@@ -253,8 +251,6 @@ func TestMemoryMixedWindows(t *testing.T) {
 	}
 }
 
-// A key's window ends on time even while older keys with longer windows are
-// still tracked ahead of it.
 func TestMemoryKeyResetsAmongLongerWindows(t *testing.T) {
 	now := epoch
 	lim := newMemory(t, ratelimit.MemoryConfig{Now: func() time.Time { return now }})
@@ -272,8 +268,6 @@ func TestMemoryKeyResetsAmongLongerWindows(t *testing.T) {
 	}
 }
 
-// Throttled keys whose windows have all ended each get one fresh window,
-// whatever order they return in.
 func TestMemoryThrottledKeysResetInAnyOrder(t *testing.T) {
 	now := epoch
 	lim := newMemory(t, ratelimit.MemoryConfig{Now: func() time.Time { return now }})
@@ -296,8 +290,6 @@ func TestMemoryThrottledKeysResetInAnyOrder(t *testing.T) {
 	}
 }
 
-// A full limiter frees exactly the slots whose windows have ended, whatever
-// order the keys arrived in.
 func TestMemoryMixedWindowsReclaimCapacity(t *testing.T) {
 	now := epoch
 	lim := newMemory(t, ratelimit.MemoryConfig{MaxKeys: 2048, Now: func() time.Time { return now }})
@@ -324,7 +316,6 @@ func TestMemoryMixedWindowsReclaimCapacity(t *testing.T) {
 	}
 }
 
-// Below capacity, Memory answers exactly like a plain fixed-window counter.
 func TestMemoryMatchesFixedWindowModel(t *testing.T) {
 	type window struct {
 		count int

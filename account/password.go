@@ -145,15 +145,13 @@ func (s *Service) SetPassword(ctx context.Context, id, password string) error {
 	return s.replacePassword(ctx, id, password, ReasonAdmin, nil)
 }
 
-// replacePassword rechecks the authorization against the current account
-// after hashing. Changing the hash also revokes every session and link.
-func (s *Service) replacePassword(ctx context.Context, id, password string, reason Reason, allowed func(StoredUser) bool) error {
+func (s *Service) replacePassword(ctx context.Context, id, password string, reason Reason, stillAllowed func(StoredUser) bool) error {
 	hash, err := s.hash(ctx, password)
 	if err != nil {
 		return err
 	}
 	u, err := s.update(ctx, id, func(u *StoredUser) error {
-		if u.Issuer != "" || (allowed != nil && !allowed(*u)) {
+		if u.Issuer != "" || (stillAllowed != nil && !stillAllowed(*u)) {
 			return ErrNotFound
 		}
 		u.PasswordHash = hash

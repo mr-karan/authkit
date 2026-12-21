@@ -23,7 +23,7 @@ type Querier interface {
 type Dialect struct {
 	Name              string
 	WithWriteTx       func(ctx context.Context, db *sql.DB, fn func(q Querier) error) error
-	LockRow           string // "" for SQLite, " FOR UPDATE" for PostgreSQL
+	ForUpdate         bool
 	IsUniqueViolation func(error) bool
 	LockAttempts      func(ctx context.Context, q Querier) error
 }
@@ -189,7 +189,11 @@ func (tx *accountTx) Get(ctx context.Context, by account.Lookup) (account.Stored
 	if tx.done {
 		return account.StoredUser{}, sql.ErrTxDone
 	}
-	return get(ctx, tx.q, by, tx.dialect.LockRow)
+	lock := ""
+	if tx.dialect.ForUpdate {
+		lock = " FOR UPDATE"
+	}
+	return get(ctx, tx.q, by, lock)
 }
 
 func (d Dialect) execOne(ctx context.Context, q Querier, missing error, query string, args ...any) error {

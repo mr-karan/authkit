@@ -18,7 +18,6 @@ import (
 
 const origin = "https://app.example"
 
-// formStore implements just the account and session operations used by these forms.
 type formStore struct {
 	account.AccountTx
 	account.SessionStore

@@ -272,7 +272,6 @@ func TestOIDCPreservesConcurrentRoleChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Simulate a role change just before sign-in acquires the account.
 			st.beforeTx = func() {
 				if err := s.SetRole(ctx, uid, "member"); err != nil {
 					t.Error(err)
@@ -443,7 +442,6 @@ func TestAtomicSessionRollback(t *testing.T) {
 	if err := hook(w, r, id); err != ErrUnavailable || len(w.Result().Cookies()) != 0 || len(events) != 1 || events[0].Kind != EventLoginFailed {
 		t.Fatal("failed commit leaked a cookie or success event")
 	}
-	// A creation conflict retries the whole transaction exactly once.
 	st.commitErr, events = ErrConflict, nil
 	w = httptest.NewRecorder()
 	if err := hook(w, r, id); err != nil {

@@ -220,19 +220,18 @@ func (s *Service) Purge(ctx context.Context) error {
 			return mapStoreError(err)
 		}
 	}
-	var fallback bool
+	var purgeSessionsAfterTx bool
 	err := s.store.Tx(ctx, func(tx AccountTx) error {
 		if stx := s.sessionTx(tx); stx != nil {
 			if err := stx.PurgeStaleSessions(ctx, now); err != nil {
 				return err
 			}
 		} else {
-			fallback = s.combined
+			purgeSessionsAfterTx = s.combined
 		}
 		return tx.PurgeLinks(ctx, now)
 	})
-	if err == nil && fallback {
-		// Avoid entering the same backend while its transaction holds a lock.
+	if err == nil && purgeSessionsAfterTx {
 		err = s.sessions.PurgeSessions(ctx, now)
 	}
 	return mapStoreError(err)

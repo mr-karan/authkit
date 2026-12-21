@@ -210,7 +210,6 @@ func (s *Service) send(ctx context.Context, d MailData) (err error) {
 		return err
 	}
 	m := s.formatMail(d)
-	// A custom formatter cannot redirect an account link or notice.
 	m.To = d.To
 	if err := s.mailer.Send(ctx, m); err != nil {
 		if ctx.Err() != nil {
@@ -226,11 +225,17 @@ func (s *Service) deliverLink(ctx context.Context, raw string, d MailData) error
 	if err == nil {
 		return nil
 	}
-	// A delayed failure must not invalidate a newer link for this account.
+	if dbErr := s.clearUndeliveredLink(ctx, raw); dbErr != nil && ctx.Err() == nil {
+		return ErrUnavailable
+	}
+	return err
+}
+
+func (s *Service) clearUndeliveredLink(ctx context.Context, raw string) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	key := digest(raw)
-	dbErr := s.store.Tx(cleanup, func(tx AccountTx) error {
+	return s.store.Tx(cleanup, func(tx AccountTx) error {
 		u, err := tx.Get(cleanup, Lookup{LinkDigest: key})
 		if errors.Is(err, ErrNotFound) {
 			return nil
@@ -241,8 +246,4 @@ func (s *Service) deliverLink(ctx context.Context, raw string, d MailData) error
 		u.Link = PendingLink{}
 		return tx.Update(cleanup, u)
 	})
-	if dbErr != nil && ctx.Err() == nil {
-		return ErrUnavailable
-	}
-	return err
 }

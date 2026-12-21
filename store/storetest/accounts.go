@@ -186,7 +186,6 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 			ID:       "u-bob",
 			Username: "bob",
 			Email:    "bob@example.org",
-			Role:     "", // optional Roles
 			Revision: 1,
 			Link: account.PendingLink{
 				Digest:  "lnk-bob",
@@ -198,7 +197,6 @@ func TestAccounts(t *testing.T, open func(t *testing.T) account.Store) {
 		sam := account.StoredUser{
 			ID:       "u-sam",
 			Username: "sam",
-			Role:     "", // optional Roles
 			Revision: 1,
 			Issuer:   "https://idp.example",
 			Subject:  "s-1",

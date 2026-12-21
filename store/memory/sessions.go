@@ -19,8 +19,6 @@ func NewSessions() *Sessions {
 	return &Sessions{newSessionStore()}
 }
 
-// Accounts shares this lock with its session store so both tables can
-// participate in the same transaction.
 type sessionStore struct {
 	mu             sync.Mutex
 	sessions       map[string]account.Session

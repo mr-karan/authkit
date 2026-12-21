@@ -345,7 +345,6 @@ func TestModularConfigOptions(t *testing.T) {
 		t.Fatalf("limiter error got %d, want 503", rec.Code)
 	}
 
-	// ratelimit.NewMemory returns (*Memory, error) and rejects negative MaxKeys.
 	if _, err := ratelimit.NewMemory(ratelimit.MemoryConfig{MaxKeys: -1}); err == nil {
 		t.Fatal("accepted negative MaxKeys")
 	}
@@ -357,7 +356,6 @@ func TestModularConfigOptions(t *testing.T) {
 }
 
 func TestStoreRequiresSessionStoreWhenSessionsNil(t *testing.T) {
-	// Embed only account.Store, omitting SessionStore.
 	type accountsOnly struct {
 		account.Store
 	}

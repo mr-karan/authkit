@@ -10,39 +10,61 @@ import (
 
 // Sessions is a standalone, concurrency-safe in-memory account.SessionStore.
 // It has no user table, starts no goroutines, and loses state on restart.
-// Pair it with any account.Store to exercise split-store revocation and
-// expiry-only PurgeSessions.
-type Sessions struct {
-	mu       sync.Mutex
-	sessions map[string]account.Session
-}
+type Sessions struct{ sessionStore }
 
 var _ account.SessionStore = (*Sessions)(nil)
 
 // NewSessions creates an empty in-memory session store.
 func NewSessions() *Sessions {
-	return &Sessions{sessions: make(map[string]account.Session)}
+	return &Sessions{newSessionStore()}
 }
 
-func (s *Sessions) CreateSession(ctx context.Context, sess account.Session) error {
+// Accounts shares this lock with its session store so both tables can
+// participate in the same transaction.
+type sessionStore struct {
+	mu             sync.Mutex
+	sessions       map[string]account.Session
+	sessionsByUser map[string]map[string]struct{}
+}
+
+func newSessionStore() sessionStore {
+	return sessionStore{
+		sessions:       make(map[string]account.Session),
+		sessionsByUser: make(map[string]map[string]struct{}),
+	}
+}
+
+func (s *sessionStore) insertSession(sess account.Session) error {
+	if _, exists := s.sessions[sess.Digest]; exists {
+		return account.ErrConflict
+	}
+	s.sessions[sess.Digest] = sess
+	if s.sessionsByUser[sess.UserID] == nil {
+		s.sessionsByUser[sess.UserID] = make(map[string]struct{})
+	}
+	s.sessionsByUser[sess.UserID][sess.Digest] = struct{}{}
+	return nil
+}
+
+func (s *sessionStore) removeSession(sess account.Session) {
+	delete(s.sessions, sess.Digest)
+	digests := s.sessionsByUser[sess.UserID]
+	delete(digests, sess.Digest)
+	if len(digests) == 0 {
+		delete(s.sessionsByUser, sess.UserID)
+	}
+}
+
+func (s *sessionStore) CreateSession(ctx context.Context, sess account.Session) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.sessions[sess.Digest]; exists {
-		return account.ErrConflict
-	}
-	s.sessions[sess.Digest] = sess
-	return nil
+	return s.insertSession(sess)
 }
 
-func (s *Sessions) GetSession(ctx context.Context, digest string, now time.Time) (account.Session, error) {
-	if err := ctx.Err(); err != nil {
-		return account.Session{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *sessionStore) liveSession(digest string, now time.Time) (account.Session, error) {
 	sess, ok := s.sessions[digest]
 	if !ok || !sess.Expires.After(now) {
 		return account.Session{}, account.ErrNotFound
@@ -50,7 +72,16 @@ func (s *Sessions) GetSession(ctx context.Context, digest string, now time.Time)
 	return sess, nil
 }
 
-func (s *Sessions) DeleteSession(ctx context.Context, digest string) (string, error) {
+func (s *sessionStore) GetSession(ctx context.Context, digest string, now time.Time) (account.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return account.Session{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.liveSession(digest, now)
+}
+
+func (s *sessionStore) DeleteSession(ctx context.Context, digest string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -60,34 +91,32 @@ func (s *Sessions) DeleteSession(ctx context.Context, digest string) (string, er
 	if !ok {
 		return "", account.ErrNotFound
 	}
-	delete(s.sessions, digest)
+	s.removeSession(sess)
 	return sess.UserID, nil
 }
 
-func (s *Sessions) DeleteUserSessions(ctx context.Context, userID string) error {
+func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for d, sess := range s.sessions {
-		if sess.UserID == userID {
-			delete(s.sessions, d)
-		}
+	for digest := range s.sessionsByUser[userID] {
+		s.removeSession(s.sessions[digest])
 	}
 	return nil
 }
 
 // PurgeSessions removes only sessions whose expiry is at or before now.
-func (s *Sessions) PurgeSessions(ctx context.Context, now time.Time) error {
+func (s *sessionStore) PurgeSessions(ctx context.Context, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for d, sess := range s.sessions {
+	for _, sess := range s.sessions {
 		if !sess.Expires.After(now) {
-			delete(s.sessions, d)
+			s.removeSession(sess)
 		}
 	}
 	return nil

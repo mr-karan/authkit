@@ -10,6 +10,8 @@ import (
 )
 
 var (
+	_ login.AttemptStore = (*Attempts)(nil)
+
 	errCapacity  = errors.New("memory: capacity must be positive")
 	errCollision = errors.New("memory: key already exists")
 	errExpiry    = errors.New("memory: expiration must be in the future")

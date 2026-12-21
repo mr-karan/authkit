@@ -100,7 +100,7 @@ var page = template.Must(template.New("account").Parse(`<!doctype html>
 {{else if and (eq .Kind "login") (not .Passwords)}}
 <p>Password sign-in is not enabled.</p>
 {{else}}
-<form method="post">
+{{if eq .Kind "send"}}<form method="post">{{else}}<form method="post" action="{{.BasePath}}/{{.Kind}}">{{end}}
 {{if eq .Kind "login"}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
 {{if or (eq .Kind "login") (eq .Kind "send")}}
 <p><label>Username <input required name="username" autocomplete="username"></label></p>

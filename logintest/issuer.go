@@ -3,16 +3,19 @@
 package logintest
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +32,37 @@ import (
 type grant struct {
 	challenge, redirect, client string
 	claims                      map[string]any
+	userInfo                    map[string]any
+}
+
+type memAttempts struct {
+	mu   sync.Mutex
+	data map[[32]byte]login.Attempt
+}
+
+func newMemAttempts() *memAttempts {
+	return &memAttempts{data: make(map[[32]byte]login.Attempt)}
+}
+
+func (m *memAttempts) Put(_ context.Context, key [32]byte, a login.Attempt, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.data[key]; ok && existing.Expires.After(now) {
+		return errors.New("attempt key already in use")
+	}
+	m.data[key] = a
+	return nil
+}
+
+func (m *memAttempts) Take(_ context.Context, key [32]byte, now time.Time) (login.Attempt, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.data[key]
+	delete(m.data, key)
+	if !ok || !a.Expires.After(now) {
+		return login.Attempt{}, false, nil
+	}
+	return a, true, nil
 }
 
 // Issuer is a test server with one signing key. Use Server.Client().Transport
@@ -40,6 +74,7 @@ type Issuer struct {
 	key       jose.JSONWebKey
 	codes     map[string]grant
 	userInfo  map[string]any
+	tokenInfo map[string]map[string]any
 	exchanges atomic.Int64
 }
 
@@ -47,7 +82,11 @@ type Issuer struct {
 // automatically during test cleanup.
 func New(t testing.TB) *Issuer {
 	t.Helper()
-	i := &Issuer{codes: make(map[string]grant), key: signingKey(t, oidc.RS256)}
+	i := &Issuer{
+		codes:     make(map[string]grant),
+		tokenInfo: make(map[string]map[string]any),
+		key:       signingKey(t, oidc.RS256),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", i.discovery)
 	mux.HandleFunc("POST /token", i.exchange)
@@ -131,6 +170,11 @@ func (i *Issuer) Exchanges() int64 { return i.exchanges.Load() }
 // Overrides may replace any default claim, including nonce, aud, iss and exp.
 func (i *Issuer) Authorize(t testing.TB, location string, overrides map[string]any) string {
 	t.Helper()
+	return i.authorize(t, location, overrides, nil)
+}
+
+func (i *Issuer) authorize(t testing.TB, location string, overrides, userInfo map[string]any) string {
+	t.Helper()
 	u, err := url.Parse(location)
 	if err != nil {
 		t.Fatal("invalid authorization URL")
@@ -158,9 +202,78 @@ func (i *Issuer) Authorize(t testing.TB, location string, overrides map[string]a
 	maps.Copy(claims, overrides)
 	code := rand.Text()
 	i.mu.Lock()
-	i.codes[code] = grant{q.Get("code_challenge"), q.Get("redirect_uri"), q.Get("client_id"), claims}
+	i.codes[code] = grant{q.Get("code_challenge"), q.Get("redirect_uri"), q.Get("client_id"), claims, userInfo}
 	i.mu.Unlock()
 	return i.Provider.CallbackURL + "?" + url.Values{"code": {code}, "state": {q.Get("state")}, "iss": {i.Server.URL}}.Encode()
+}
+
+// Identity returns a verified login.Identity signed by the issuer with the
+// given ID token and optional UserInfo claims. Non-standard keys in idClaims
+// are exposed as TokenClaims, and non-reserved keys in userInfoClaims as
+// UserInfoClaims. It does not mutate Provider or SetUserInfo state.
+func (i *Issuer) Identity(t testing.TB, idClaims, userInfoClaims map[string]any) login.Identity {
+	t.Helper()
+	cfg := i.Config()
+	cfg.Store = newMemAttempts()
+	var tokenClaims []string
+	for name := range idClaims {
+		switch name {
+		case "iss", "sub", "aud", "nonce", "iat", "exp", "email", "email_verified", "name", "picture":
+		default:
+			tokenClaims = append(tokenClaims, name)
+		}
+	}
+	slices.Sort(tokenClaims)
+	cfg.Providers[0].TokenClaims = tokenClaims
+
+	var ui map[string]any
+	if len(userInfoClaims) > 0 {
+		ui = maps.Clone(userInfoClaims)
+		if _, ok := ui["sub"]; !ok {
+			if sub, ok := idClaims["sub"].(string); ok && sub != "" {
+				ui["sub"] = sub
+			} else {
+				ui["sub"] = "person-1"
+			}
+		}
+		var uiClaims []string
+		for name := range userInfoClaims {
+			switch name {
+			case "iss", "sub", "email", "email_verified", "_claim_names", "_claim_sources":
+			default:
+				uiClaims = append(uiClaims, name)
+			}
+		}
+		slices.Sort(uiClaims)
+		cfg.Providers[0].UserInfo = login.UserInfoBestEffort
+		cfg.Providers[0].UserInfoClaims = uiClaims
+	}
+
+	ctx := t.Context()
+	key := cfg.Providers[0].Key
+	client, err := login.New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("logintest.Identity login.New: %v", err)
+	}
+	start, err := client.Begin(ctx, key, login.Request{Method: http.MethodGet, EscapedPath: "/login"})
+	if err != nil {
+		t.Fatalf("logintest.Identity Begin: %v", err)
+	}
+	cb := i.authorize(t, start.URL, idClaims, ui)
+	u, err := url.Parse(cb)
+	if err != nil {
+		t.Fatalf("logintest.Identity parse callback: %v", err)
+	}
+	res, _, err := client.Finish(ctx, key, login.Request{
+		Method:      http.MethodGet,
+		EscapedPath: u.EscapedPath(),
+		RawQuery:    u.RawQuery,
+		Cookies:     []*http.Cookie{start.Cookie},
+	})
+	if err != nil {
+		t.Fatalf("logintest.Identity Finish: %v", err)
+	}
+	return res.Identity
 }
 
 func respond(w http.ResponseWriter, v any) {
@@ -191,10 +304,20 @@ func (i *Issuer) keys(w http.ResponseWriter, _ *http.Request) {
 	respond(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{public}})
 }
 
-func (i *Issuer) info(w http.ResponseWriter, _ *http.Request) {
+func (i *Issuer) info(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
-	respond(w, i.userInfo)
+	var claims map[string]any
+	var found bool
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		if claims, found = i.tokenInfo[tok]; found {
+			delete(i.tokenInfo, tok)
+		}
+	}
+	if !found {
+		claims = i.userInfo
+	}
+	i.mu.Unlock()
+	respond(w, claims)
 }
 
 func (i *Issuer) exchange(w http.ResponseWriter, r *http.Request) {
@@ -225,5 +348,11 @@ func (i *Issuer) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	signed := oidctest.SignIDToken(key.Key, key.KeyID, key.Algorithm, string(raw))
-	respond(w, map[string]any{"access_token": rand.Text(), "token_type": "Bearer", "id_token": signed})
+	accessToken := rand.Text()
+	if g.userInfo != nil {
+		i.mu.Lock()
+		i.tokenInfo[accessToken] = g.userInfo
+		i.mu.Unlock()
+	}
+	respond(w, map[string]any{"access_token": accessToken, "token_type": "Bearer", "id_token": signed})
 }

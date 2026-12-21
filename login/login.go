@@ -26,6 +26,8 @@ const (
 )
 
 // Attempt holds private, short-lived data. Never log it or send it to a browser.
+// MarshalJSON is intentionally omitted so custom AttemptStore implementations can
+// serialize attempts; never marshal an Attempt into logs or HTTP responses.
 type Attempt struct {
 	Fingerprint                        [32]byte
 	CallbackURL, Nonce, Verifier, Next string

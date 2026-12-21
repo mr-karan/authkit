@@ -435,3 +435,70 @@ func TestCloseWhileSubmitting(t *testing.T) {
 		t.Fatal("Close did not stop dispatcher")
 	}
 }
+
+func TestDefaultLoginFormActionWithNext(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		basePath string
+		wantBase string
+	}{
+		{name: "default", basePath: "", wantBase: "/auth"},
+		{name: "custom", basePath: "/accounts", wantBase: "/accounts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := accounts(t, account.Config{
+				BasePath:  tc.basePath,
+				Passwords: true,
+				Roles:     map[string][]string{"member": {"view"}, "admin": {"accounts.invite.member"}},
+				Mailer:    mailFunc(func(context.Context, account.Message) error { return nil }),
+			})
+			ctx := t.Context()
+			if _, err := a.CreateLocal(ctx, "alice", "alice@example.org", "member", "synthetic-password"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.CreateLocal(ctx, "admin", "admin@example.org", "admin", "synthetic-admin-password"); err != nil {
+				t.Fatal(err)
+			}
+			s := web(t, Config{Accounts: a})
+			h := s.Routes()
+
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", origin+tc.wantBase+"/login?next=/reports", nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET login got %d", w.Code)
+			}
+			body := w.Body.String()
+			wantForm := `<form method="post" action="` + tc.wantBase + `/login">`
+			if !strings.Contains(body, wantForm) {
+				t.Fatalf("login form missing %q in %q", wantForm, body)
+			}
+			if !strings.Contains(body, `<input type="hidden" name="next" value="/reports">`) {
+				t.Fatalf("login form missing hidden next field in %q", body)
+			}
+
+			w = submit(ctx, h, tc.wantBase+"/login", "username=alice&password=synthetic-password&next=/reports", nil)
+			if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/reports" {
+				t.Fatalf("POST login action got %d, location %q", w.Code, w.Header().Get("Location"))
+			}
+
+			w = submit(ctx, h, tc.wantBase+"/login", "username=admin&password=synthetic-admin-password", nil)
+			if w.Code != http.StatusSeeOther || len(w.Result().Cookies()) != 1 {
+				t.Fatalf("admin login got %d", w.Code)
+			}
+			invite, err := s.InviteHandler("member")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("GET", origin+"/admin/invite", nil)
+			req.AddCookie(w.Result().Cookies()[0])
+			w = httptest.NewRecorder()
+			invite.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET invite got %d", w.Code)
+			}
+			if !strings.Contains(w.Body.String(), `<form method="post">`) {
+				t.Fatalf("PageSend should omit action attribute, got %q", w.Body.String())
+			}
+		})
+	}
+}

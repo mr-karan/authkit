@@ -39,10 +39,10 @@ func (s *Service) emit(ctx context.Context, e Event) {
 	}
 }
 
-// failed reports a refused sign-in. Storage failures override reason.
+// failed reports a refused sign-in. Operational failures override reason.
 func (s *Service) failed(ctx context.Context, e Event, err error) {
 	e.Kind = EventLoginFailed
-	if errors.Is(err, ErrUnavailable) {
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		e.Reason = ReasonUnavailable
 	}
 	s.emit(ctx, e)

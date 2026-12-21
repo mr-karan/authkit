@@ -26,7 +26,7 @@ const (
 	// EventLoginFailed
 	ReasonCredentials      Reason = "credentials"       // unknown username, wrong password or inactive account
 	ReasonLimited          Reason = "limited"           // a rate limit refused the attempt
-	ReasonUnavailable      Reason = "unavailable"       // storage or hashing capacity failed
+	ReasonUnavailable      Reason = "unavailable"       // storage, hashing, or request context failed
 	ReasonNotProvisioned   Reason = "not_provisioned"   // no account for the OIDC identity, and no Create
 	ReasonDisabled         Reason = "disabled"          // the account is disabled
 	ReasonChanged          Reason = "changed"           // the account was revoked, disabled, deleted or given a new password during sign-in

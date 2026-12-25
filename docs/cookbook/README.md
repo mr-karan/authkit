@@ -9,6 +9,7 @@ These recipes combine authkit packages for browser login, sessions, and access c
 | Starting point | Recipe |
 | --- | --- |
 | New app with username and password | Mount the account service below. Create the first administrator from your app's command line. |
+| Username-free sign-in | [Register and manage passkeys](passkeys.md) from an authenticated session. |
 | SSO beside password login | Follow [password and OIDC on one account store](#password-and-oidc-on-one-account-store). Both sign-in methods create the same kind of session. |
 | SSO only, with built-in sessions | Leave `Passwords` off. Admit identities with an [admission hook](#add-oidc-to-the-same-application) or provision exact subjects ahead of time. |
 | Existing user directory, sessions, or several team roles | Keep your schema. Use [loginhttp](../integration.md) and supply your own admission callback. |
@@ -31,7 +32,7 @@ The account packages split into two parts.
 - `account.Service` holds accounts, sessions, passwords, and mail. It runs every operation on the caller's goroutine, starts no goroutines, and has no `Close` method.
 - `accounthttp.Web` serves the browser forms and the access checks for one `account.Service`. It owns the return paths, page rendering, form rate limits, and the reset request queue.
 
-First add the steps from `sqlite.AccountMigrations()` or `postgres.AccountMigrations()` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [store/sqlite/migrations/account](../../store/sqlite/migrations/account) and [store/postgres/migrations/account](../../store/postgres/migrations/account) for review. On SQLite, step 2 rebuilds `authkit_users`. If that table already has rows, apply step 2 with foreign keys off. In every case, drop and recreate your views, triggers, and indexes that name it in the same transaction, as [the operations guide](operations.md#apply-migrations) describes. A fresh install without such objects needs nothing special. The steps create `authkit_users` and `authkit_sessions` on SQLite 3.35+ or PostgreSQL. Pass the migrated `*sql.DB` to `sqlite.NewAccounts` or `postgres.NewAccounts`. Your program owns the database and the driver.
+First add the steps from `sqlite.AccountMigrations()` or `postgres.AccountMigrations()` to your app's migration process, in order, and record how many have run. A later release only appends steps, so an upgrade applies the new ones. The same SQL is in [store/sqlite/migrations/account](../../store/sqlite/migrations/account) and [store/postgres/migrations/account](../../store/postgres/migrations/account) for review. On SQLite, step 2 rebuilds `authkit_users`. If that table already has rows, apply step 2 with foreign keys off. In every case, drop and recreate your views, triggers, and indexes that name it in the same transaction, as [the operations guide](operations.md#apply-migrations) describes. A fresh install without such objects needs nothing special. The steps create `authkit_users`, `authkit_sessions`, `authkit_passkeys` and `authkit_ceremonies` on SQLite 3.35+ or PostgreSQL. Pass the migrated `*sql.DB` to `sqlite.NewAccounts` or `postgres.NewAccounts`. Your program owns the database and the driver.
 
 This setup turns on passwords and accepts an optional mail transport. Tests can supply an inbox, and deployments can use [SMTP](passwords.md#connect-an-smtp-relay).
 
@@ -296,7 +297,7 @@ mux.Handle("POST /reports/{id}/archive", accounts.Protect(http.HandlerFunc(
 	})))
 ```
 
-- **Audit.** `OnEvent` receives an `account.Event`. It carries an `EventKind`, the method, the account, the time, and a `Reason` constant. The kinds are `EventLogin`, `EventLoginFailed`, `EventLogout`, `EventCreated`, `EventInvited`, `EventPasswordSet`, `EventRoleChanged`, `EventRevoked`, `EventDisabled`, `EventEnabled`, and `EventDeleted`. The constants in [account/codes.go](../../account/codes.go) list every value. Events never carry passwords, cookies, tokens, link secrets, or email addresses. A failed password sign-in names the account only when the username matched one. The hook runs on the request goroutine after the change commits, so keep it fast.
+- **Audit.** `OnEvent` receives an `account.Event`. It carries an `EventKind`, the method, the account, the time, and a `Reason` constant. The kinds are `EventLogin`, `EventLoginFailed`, `EventPasskeyAdded`, `EventPasskeyRenamed`, `EventPasskeyDeleted`, `EventLogout`, `EventCreated`, `EventInvited`, `EventPasswordSet`, `EventRoleChanged`, `EventRevoked`, `EventDisabled`, `EventEnabled`, and `EventDeleted`. The constants in [account/codes.go](../../account/codes.go) list every value. Events never carry passwords, cookies, tokens, link secrets, or email addresses. A failed password sign-in names the account only when the username matched one. The hook runs on the request goroutine after the change commits, so keep it fast.
 
 ## Continue with the recipes
 

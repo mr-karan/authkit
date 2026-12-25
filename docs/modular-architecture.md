@@ -8,7 +8,7 @@ This document describes the package layout of authkit `v0.5` and the contracts b
 2. **One-way dependencies.** Store packages import `account` and `login`. `account` never imports `database/sql`, SQL migrations, or drivers.
 3. **Minimal background work.** `account`, `ratelimit`, and the stores run every operation on the caller's goroutine. `login` runs OIDC discovery in a background goroutine bounded by `Timeout` (in both eager `New` and `LazyDiscovery`), so a canceled caller stops waiting while shared discovery completes. Only `accounthttp` starts a worker, and only when password recovery is on.
 4. **No security regressions.** Atomic session rotation on combined `SessionTx` stores, post-write revision rechecks on split session stores, revision-checked revocation, single-use link redemption, bounded timing-safe password checks, and claim provenance hold across every seam.
-5. **Schema compatibility.** The SQLite and PostgreSQL migration files are byte-for-byte identical to `v0.3.0`. Upgrades from `v0.3.0` or `v0.4` need no data migration.
+5. **Schema compatibility.** Released migration files remain unchanged. Apply [account step 3](cookbook/operations.md#apply-migrations) for the passkey tables.
 
 ## Package layout
 
@@ -31,7 +31,7 @@ authkit/
 │   └── sqlstore/    # SQL shared by store/sqlite and store/postgres
 └── examples/        # Separate module with its own go.mod
     ├── web/         # OIDC with SCS sessions and store/memory
-    └── accounts/    # Passwords and OIDC with store/sqlite
+    └── accounts/    # Passwords, passkeys and OIDC with store/sqlite
 ```
 
 ### Dependency rules
@@ -113,6 +113,8 @@ type SessionAuthenticator interface {
 	AuthenticateSession(ctx context.Context, digest string, now time.Time) (StoredUser, error)
 }
 ```
+
+[Passkey support](cookbook/passkeys.md) adds optional `PasskeyStore` and `PasskeyTx` interfaces. WebAuthn verification lives in `account`. The OIDC packages have no WebAuthn dependency.
 
 With `account.Config.Sessions` nil, `Store` must implement `SessionStore`. The service then checks two optional interfaces. When the `AccountTx` also implements `SessionTx`, a sign-in reads the account, creates the session, and deletes the replaced session in one transaction. When the store implements `SessionAuthenticator`, a request resolves its session and account in one read. A non-nil `Config.Sessions` is always a separate store. The service then uses plain reads and writes, rechecks the account revision after it creates a session, and purges only expired sessions.
 

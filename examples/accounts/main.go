@@ -1,10 +1,11 @@
-// Command accounts runs a disposable, loopback-only password and OIDC demo.
+// Command accounts runs a disposable, loopback-only password, passkey and OIDC demo.
 // It never contacts an SMTP relay. Open the temporary mail directory locally.
 package main
 
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"log"
@@ -26,8 +27,11 @@ import (
 
 const (
 	addr   = "127.0.0.1:8090"
-	origin = "http://" + addr
+	origin = "http://localhost:8090"
 )
+
+//go:embed passkeys.html
+var passkeyPage string
 
 type mailbox string
 
@@ -76,6 +80,7 @@ func run() error {
 
 	accounts, err := account.New(account.Config{
 		Store: st, Origin: origin, CookieName: "demo", Development: true,
+		Passkeys:  &account.PasskeyConfig{DisplayName: "Authkit demo"},
 		Passwords: true, Mailer: mailbox(inbox),
 		Roles: map[string][]string{
 			"member": {"reports.read"},
@@ -114,6 +119,10 @@ func run() error {
 	mux := http.NewServeMux()
 	mux.Handle("/auth/", web.Routes())
 	mux.Handle("/invite-member", inviteMember)
+	mux.Handle("GET /passkeys", web.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, passkeyPage)
+	})))
 	mux.Handle("GET /reports", reports)
 	useOIDC := os.Getenv("OIDC_ISSUER") != ""
 	if useOIDC {
@@ -124,6 +133,7 @@ func run() error {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<title>Accounts</title><h1>Accounts</h1>
         <p><a href="/auth/login">Sign in with a password</a></p>
+        <p><a href="/passkeys">Sign in with or manage passkeys</a></p>
         <p><a href="/reports">View reports</a></p>
         <p><a href="/invite-member">Invite a member</a></p>
         <p><a href="/auth/change">Change password</a></p>

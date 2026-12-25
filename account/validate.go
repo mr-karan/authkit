@@ -52,8 +52,11 @@ func NormalizeUsername(s string) (string, bool) {
 // ValidGroup reports whether g can be stored in Admission.Groups:
 // 1 to MaxGroupLength bytes of valid UTF-8 with no Unicode control characters.
 func ValidGroup(g string) bool {
-	return len(g) > 0 && len(g) <= MaxGroupLength && utf8.ValidString(g) &&
-		strings.IndexFunc(g, unicode.IsControl) < 0
+	return validDisplayText(g, MaxGroupLength)
+}
+
+func validDisplayText(s string, maxBytes int) bool {
+	return len(s) > 0 && len(s) <= maxBytes && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 // ParseOrigin validates raw as a canonical origin accepted by Config.Origin.

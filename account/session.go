@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,8 +21,9 @@ type User struct {
 	Issuer, Subject string
 	// Groups is the snapshot an Admit hook stored at the last sign-in.
 	// Treat it as data for the application's own access decisions.
-	Groups []string
-	grants map[string]bool
+	Groups   []string
+	revision int64
+	grants   map[string]bool
 }
 
 // Can reports whether the account's role grants the exact action.
@@ -41,10 +44,26 @@ func Current(r *http.Request) (User, bool) {
 
 func (s *Service) cookieValue(r *http.Request) string {
 	cs := r.CookiesNamed(s.cookie)
-	if len(cs) != 1 || len(cs[0].Value) != 43 {
+	if len(cs) != 1 {
 		return ""
 	}
-	return cs[0].Value
+	raw := cs[0].Value
+	if len(raw) != 43 && (len(raw) < 45 || len(raw) > 64 || raw[43] != '.') {
+		return ""
+	}
+	return raw
+}
+
+// Only read the timestamp after Authenticate has checked the digest of the
+// entire cookie. Legacy sessions have no timestamp and cannot enroll.
+func (s *Service) freshEnrollmentSession(r *http.Request) bool {
+	_, stamp, _ := strings.Cut(s.cookieValue(r), ".")
+	ns, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	age := s.now().Sub(time.Unix(0, ns))
+	return age >= 0 && age <= s.passkeys.maxEnrollmentSessionAge
 }
 
 func (s *Service) setCookie(w http.ResponseWriter, raw string) {
@@ -117,6 +136,11 @@ func (s *Service) SignInPassword(w http.ResponseWriter, r *http.Request, usernam
 func (s *Service) start(w http.ResponseWriter, r *http.Request, e *Event, resolve func(AccountTx) (StoredUser, EventKind, error)) error {
 	ctx := r.Context()
 	raw := token()
+	if s.PasskeysEnabled() {
+		// Bind sign-in time to the session digest independently of changes
+		// to SessionLifetime or the choice of session store.
+		raw += "." + strconv.FormatInt(s.now().UnixNano(), 10)
+	}
 	var replace string
 	if old := s.cookieValue(r); old != "" {
 		replace = digest(old)
@@ -265,7 +289,7 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 	if err != nil {
 		return User{}, mapStoreError(err)
 	}
-	if su.Disabled || !s.roleAllowed(su.Role) || (su.Issuer == "" && !s.passwords) {
+	if su.Disabled || !s.roleAllowed(su.Role) || (su.Issuer == "" && !s.passwords && !s.PasskeysEnabled()) {
 		return User{}, ErrDenied
 	}
 	return User{
@@ -276,6 +300,7 @@ func (s *Service) Authenticate(r *http.Request) (User, error) {
 		Issuer:   su.Issuer,
 		Subject:  su.Subject,
 		Groups:   slices.Clone(su.Groups),
+		revision: su.Revision,
 		grants:   s.roles[su.Role],
 	}, nil
 }

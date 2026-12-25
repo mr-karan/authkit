@@ -93,6 +93,10 @@ func (a *Accounts) Tx(ctx context.Context, fn func(account.AccountTx) error) err
 	return a.core.Tx(ctx, fn)
 }
 
+func (a *Accounts) GetPasskey(ctx context.Context, id string) (account.StoredPasskey, error) {
+	return a.core.GetPasskey(ctx, id)
+}
+
 func (a *Accounts) CreateSession(ctx context.Context, s account.Session) error {
 	return a.core.CreateSession(ctx, s)
 }

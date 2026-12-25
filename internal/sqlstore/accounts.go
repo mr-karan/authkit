@@ -26,6 +26,7 @@ type Dialect struct {
 	ForUpdate         bool
 	IsUniqueViolation func(error) bool
 	LockAttempts      func(ctx context.Context, q Querier) error
+	LockCeremonies    func(ctx context.Context, q Querier) error
 }
 
 // Accounts stores accounts and sessions in the same database.

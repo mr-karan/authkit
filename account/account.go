@@ -1,7 +1,8 @@
 // Package account provides optional pluggable accounts for Go web apps.
 // Use one service per application. Each account is either local, with a
 // password, or bound to an exact OIDC issuer and subject, provisioned ahead
-// of time or created through the application's admission hook.
+// of time or created through the application's admission hook. Optional
+// passkeys provide a separate sign-in method for existing accounts.
 package account
 
 import (
@@ -23,6 +24,9 @@ import (
 var (
 	// ErrDenied covers invalid credentials, ineligible users and invalid links.
 	ErrDenied = errors.New("account: request denied")
+	// ErrFreshSignInRequired means passkey enrollment needs a new sign-in.
+	// It also matches ErrDenied.
+	ErrFreshSignInRequired = fmt.Errorf("%w: sign in again to add a passkey", ErrDenied)
 	// ErrPassword indicates a new password failed policy.
 	ErrPassword = errors.New("account: password rejected")
 	// ErrDelivery means the mail transport failed.
@@ -83,6 +87,9 @@ type Config struct {
 	// change forms, and sessions of local accounts. Administrators set
 	// passwords with CreateLocal and SetPassword.
 	Passwords bool
+	// Passkeys enables discoverable WebAuthn sign-in and local sessions.
+	// Nil disables passkeys. Store must implement PasskeyStore.
+	Passkeys *PasskeyConfig
 	// Hasher hashes and verifies local passwords. When nil, New constructs a
 	// default Argon2id hasher via NewArgon2id.
 	Hasher PasswordHasher
@@ -135,6 +142,7 @@ type Service struct {
 	secure            bool
 	hasRoles          bool
 	roles             map[string]map[string]bool
+	passkeys          *passkeyService
 	passwords         bool
 	hasher            PasswordHasher
 	minPasswordLength int
@@ -168,6 +176,8 @@ func mapStoreError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrFreshSignInRequired):
+		return ErrFreshSignInRequired
 	case errors.Is(err, ErrNotFound), errors.Is(err, ErrDenied):
 		return ErrDenied
 	case errors.Is(err, ErrConflict):
@@ -332,6 +342,12 @@ func New(cfg Config) (*Service, error) {
 		now:               now,
 		newID:             newID,
 		lifetime:          lifetime,
+	}
+	if cfg.Passkeys != nil {
+		s.passkeys, err = newPasskeys(cfg.Store, cfg.Origin, *cfg.Passkeys)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if s.hasher == nil {
 		s.hasher, err = NewArgon2id(Argon2idConfig{})

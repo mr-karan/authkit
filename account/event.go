@@ -14,7 +14,7 @@ import (
 type Event struct {
 	// Kind says what happened. See the EventKind constants.
 	Kind EventKind
-	// Method is "password" or "oidc" for sign-in events and for accounts
+	// Method is "password", "passkey" or "oidc" for sign-in events and for accounts
 	// created through OIDC. It is empty for administrative changes.
 	Method string
 	// UserID and Username name the account when one is known. A failed

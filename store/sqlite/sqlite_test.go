@@ -32,6 +32,47 @@ func migratedAccountDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func TestPurgeWithoutPasskeyTables(t *testing.T) {
+	db := sqliteDB(t, false)
+	for _, step := range sqlite.AccountMigrations()[:2] {
+		check(t, apply(t, db, step))
+	}
+	st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db})
+	check(t, err)
+	cfg := account.Config{Store: st, Origin: "https://app.example", CookieName: "app"}
+	svc, err := account.New(cfg)
+	check(t, err)
+	check(t, svc.Purge(t.Context()))
+
+	cfg.Passkeys = &account.PasskeyConfig{DisplayName: "Example"}
+	svc, err = account.New(cfg)
+	check(t, err)
+	if err := svc.Purge(t.Context()); !errors.Is(err, account.ErrUnavailable) {
+		t.Fatalf("enabled passkeys with missing tables: %v", err)
+	}
+}
+
+func TestPasskeysConformance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passkeys.db") + "?_pragma=busy_timeout(5000)"
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		check(t, err)
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	db, db2 := open(), open()
+	for _, step := range sqlite.AccountMigrations() {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	a, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db})
+	check(t, err)
+	b, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: db2})
+	check(t, err)
+	storetest.TestPasskeys(t, a, b)
+}
+
 func TestAccountsConformance(t *testing.T) {
 	storetest.TestAccounts(t, func(t *testing.T) account.Store {
 		st, err := sqlite.NewAccounts(sqlite.AccountsConfig{DB: migratedAccountDB(t)})

@@ -30,12 +30,13 @@ func TestMigrationCopies(t *testing.T) {
 	}
 }
 
-// Released steps never change. Hashes match authkit v0.3.0 byte for byte.
+// Released steps never change. The first two match authkit v0.3.0 byte for byte.
 func TestReleasedMigrations(t *testing.T) {
 	accounts, attempts := sqlite.AccountMigrations(), sqlite.AttemptMigrations()
 	wantAccount := []string{
 		"acc7ab50c3ee1a59b4324fb63aa8e73ed5a9fba900502ea4eb199763d929d2c8",
 		"2e73448ea9ceb2556e3b527080efc2a78d2b23dc53f73f604241b68aa8ca00b8",
+		"aa16ddea751e86ba26eb3c2c396df8f21544f41aab1325917c46488b93158c88",
 	}
 	if len(accounts) != len(wantAccount) {
 		t.Fatalf("%d account steps, want %d", len(accounts), len(wantAccount))
@@ -390,7 +391,7 @@ func TestSQLiteStepTwoRefusesTableObjects(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
-	if len(sqlite.AccountMigrations()) != 2 {
+	if len(sqlite.AccountMigrations()) != 3 {
 		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(sqlite.AccountMigrations()))
 	}
 	ctx := t.Context()
@@ -425,6 +426,13 @@ func TestAccountsReady(t *testing.T) {
 	_, err = db.Exec(`DROP TABLE temp.authkit_users`)
 	check(t, err)
 	_, err = db.Exec(sqlite.AccountMigrations()[1])
+	check(t, err)
+	ready, err = sqlite.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("step 2 reported ready")
+	}
+	_, err = db.Exec(sqlite.AccountMigrations()[2])
 	check(t, err)
 	ready, err = sqlite.AccountsReady(ctx, db)
 	check(t, err)

@@ -7,9 +7,9 @@ All storage implementations live under `store/`.
 | [`store/memory`](../store/memory) | In-memory accounts with sessions, standalone sessions, and OIDC attempts | None |
 | [`store/sqlite`](../store/sqlite) | SQLite 3.35+ accounts with sessions, and OIDC attempts | `sqlite.AccountMigrations()`, `sqlite.AttemptMigrations()` |
 | [`store/postgres`](../store/postgres) | PostgreSQL accounts with sessions, and OIDC attempts | `postgres.AccountMigrations()`, `postgres.AttemptMigrations()` |
-| [`store/storetest`](../store/storetest) | Conformance suites `TestAccounts`, `TestSessions`, and `TestAttempts` | None |
+| [`store/storetest`](../store/storetest) | Conformance suites `TestAccounts`, `TestSessions`, `TestPasskeys`, and `TestAttempts` | None |
 
-The SQL files under `store/sqlite/migrations` and `store/postgres/migrations` are byte-for-byte identical to the `v0.3.0` files. A deployment that ran the `v0.3.0` steps needs no schema change.
+Released steps are unchanged. Apply [account step 3](cookbook/operations.md#apply-migrations) after the two original steps. The OIDC attempt schema is unchanged.
 
 ## Pending OIDC logins
 
@@ -63,9 +63,15 @@ if err != nil {
 }
 ```
 
-`sqlite.AccountMigrations()` and `postgres.AccountMigrations()` return a copy of the ordered account steps. Apply each step once, in order, and record the count. See [apply migrations](cookbook/operations.md#apply-migrations). `sqlite.AccountsReady(ctx, db)` and `postgres.AccountsReady(ctx, db)` report whether the current steps ran. They check that `authkit_users`, with the step 2 `oidc_groups` column, and `authkit_sessions` exist as real tables. On PostgreSQL the tables must resolve through `search_path` to persistent regular or partitioned tables. Call one of them at startup to refuse to serve with an old schema.
+`sqlite.AccountMigrations()` and `postgres.AccountMigrations()` return a copy of the ordered account steps. Apply each step once, in order, and record the count. See [apply migrations](cookbook/operations.md#apply-migrations). `sqlite.AccountsReady(ctx, db)` and `postgres.AccountsReady(ctx, db)` report whether the current steps ran. They check that `authkit_users`, with the step 2 `oidc_groups` column, `authkit_sessions`, `authkit_passkeys` and `authkit_ceremonies` exist as real tables. On PostgreSQL the tables must resolve through `search_path` to persistent regular or partitioned tables. Call one of them at startup to refuse to serve with an old schema.
 
 `memory.NewAccounts()` keeps accounts and sessions in one process under one lock. It indexes accounts by username, email, OIDC identity, and link digest, so each `Get` is one map lookup. `Tx` holds the lock for the whole callback and records an undo step for each write. When the callback returns an error or panics, `Tx` replays the undo steps in reverse order, so no partial write survives. `memory.NewSessions()` is a standalone `account.SessionStore` with no user table.
+
+## Passkeys and ceremonies
+
+All three account stores implement `account.PasskeyStore`. An alternate store only needs this extension when passkeys are enabled. Return a snapshot from `GetPasskey` and provide an `account.PasskeyTx` inside `Store.Tx`. Serialize credential writes with the owning user row. Use a globally unique credential ID, scope all changes to that owner and relying party, and preserve the entire credential JSON including the authenticator counter and flags. Keep credential data and ceremony state private. Store only the digest of the browser binding.
+
+A registration ceremony belongs to one account. A discoverable login has no account until verification. Both expire after five minutes. SQL stores use Unix milliseconds for this expiry. Reject collisions with `ErrConflict`. Atomically delete and return a live matching ceremony, or return `ErrNotFound` for a missing or expired record. The service commits consumption before verification. Starts and, when passkeys are enabled, `Service.Purge` reclaim expired rows. All built-in stores accept up to 4,096 pending ceremonies (`account.MaxPendingCeremonies`) and return `ErrUnavailable` at capacity. Serialize the capacity check and insert across writers. Deleting a user must remove their credentials and registration ceremonies in the same transaction. Exercise these guarantees with `storetest.TestPasskeys(t, a, b)` using two handles to one isolated database.
 
 ## Writing another store
 

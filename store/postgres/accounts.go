@@ -16,6 +16,7 @@ var dialect = sqlstore.Dialect{
 	ForUpdate:         true,
 	IsUniqueViolation: isUniqueViolation,
 	LockAttempts:      lockAttempts,
+	LockCeremonies:    lockCeremonies,
 }
 
 func beginTx(ctx context.Context, db *sql.DB, fn func(q sqlstore.Querier) error) error {
@@ -33,6 +34,13 @@ func beginTx(ctx context.Context, db *sql.DB, fn func(q sqlstore.Querier) error)
 func isUniqueViolation(err error) bool {
 	var sqlErr interface{ SQLState() string }
 	return errors.As(err, &sqlErr) && sqlErr.SQLState() == "23505"
+}
+
+// Serialize capacity checks without blocking ordinary deletes, including
+// the expiry purge that each writer already ran in this transaction.
+func lockCeremonies(ctx context.Context, q sqlstore.Querier) error {
+	_, err := q.ExecContext(ctx, "LOCK TABLE authkit_ceremonies IN SHARE UPDATE EXCLUSIVE MODE")
+	return err
 }
 
 func lockAttempts(ctx context.Context, q sqlstore.Querier) error {
@@ -79,6 +87,10 @@ func (a *Accounts) List(ctx context.Context) ([]account.StoredUser, error) {
 
 func (a *Accounts) Tx(ctx context.Context, fn func(account.AccountTx) error) error {
 	return a.core.Tx(ctx, fn)
+}
+
+func (a *Accounts) GetPasskey(ctx context.Context, id string) (account.StoredPasskey, error) {
+	return a.core.GetPasskey(ctx, id)
 }
 
 func (a *Accounts) CreateSession(ctx context.Context, s account.Session) error {

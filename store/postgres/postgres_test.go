@@ -32,6 +32,24 @@ func migratedAccountDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func TestPasskeysConformance(t *testing.T) {
+	db, schema := openIsolatedSchema(t)
+	cfg, err := pgx.ParseConfig(os.Getenv("AUTHKIT_TEST_POSTGRES"))
+	check(t, err)
+	cfg.RuntimeParams["search_path"] = schema
+	db2 := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { db2.Close() })
+	for _, step := range postgres.AccountMigrations() {
+		_, err := db.Exec(step)
+		check(t, err)
+	}
+	a, err := postgres.NewAccounts(postgres.AccountsConfig{DB: db})
+	check(t, err)
+	b, err := postgres.NewAccounts(postgres.AccountsConfig{DB: db2})
+	check(t, err)
+	storetest.TestPasskeys(t, a, b)
+}
+
 func TestAccountsConformance(t *testing.T) {
 	storetest.TestAccounts(t, func(t *testing.T) account.Store {
 		st, err := postgres.NewAccounts(postgres.AccountsConfig{DB: migratedAccountDB(t)})

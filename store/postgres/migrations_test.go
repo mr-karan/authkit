@@ -32,12 +32,13 @@ func TestMigrationCopies(t *testing.T) {
 	}
 }
 
-// Released steps never change. Hashes match authkit v0.3.0 byte for byte.
+// Released steps never change. The first two match authkit v0.3.0 byte for byte.
 func TestReleasedMigrations(t *testing.T) {
 	accounts, attempts := postgres.AccountMigrations(), postgres.AttemptMigrations()
 	wantAccount := []string{
 		"acc7ab50c3ee1a59b4324fb63aa8e73ed5a9fba900502ea4eb199763d929d2c8",
 		"9cf4ce9607779bb862bcdf13fbc469c42f3f1ef9b7a90200eb4fb81dba571036",
+		"324e44c80b47210b764b5a7aeab744af9c98fa39608c141c873bb851b4e8f38e",
 	}
 	if len(accounts) != len(wantAccount) {
 		t.Fatalf("%d account steps, want %d", len(accounts), len(wantAccount))
@@ -158,7 +159,7 @@ func TestPostgresMigrationKeepsAppRows(t *testing.T) {
 }
 
 func TestAccountsReady(t *testing.T) {
-	if len(postgres.AccountMigrations()) != 2 {
+	if len(postgres.AccountMigrations()) != 3 {
 		t.Fatalf("AccountMigrations has %d steps; update AccountsReady", len(postgres.AccountMigrations()))
 	}
 	ctx := t.Context()
@@ -198,6 +199,13 @@ func TestAccountsReady(t *testing.T) {
 		t.Fatal("step 1 only reported ready")
 	}
 	_, err = db.Exec(postgres.AccountMigrations()[1])
+	check(t, err)
+	ready, err = postgres.AccountsReady(ctx, db)
+	check(t, err)
+	if ready {
+		t.Fatal("step 2 reported ready")
+	}
+	_, err = db.Exec(postgres.AccountMigrations()[2])
 	check(t, err)
 	ready, err = postgres.AccountsReady(ctx, db)
 	check(t, err)

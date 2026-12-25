@@ -211,8 +211,80 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// Purge clears expired links and sessions. Combined transactions also remove
-// sessions for deleted accounts and stale revisions.
+// AdminListPasskeys lists the account's credentials for this relying party,
+// even if the account is disabled. The caller must authorize the administrator.
+func (s *Service) AdminListPasskeys(ctx context.Context, userID string) ([]Passkey, error) {
+	var out []Passkey
+	err := s.adminPasskeys(ctx, userID, func(tx PasskeyTx) error {
+		keys, err := tx.ListPasskeys(ctx, userID, s.passkeys.rpID)
+		if err != nil {
+			return err
+		}
+		out = passkeyList(keys)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AdminDeletePasskey removes a credential for this account and relying party,
+// even the last login method. Authorize the administrator first. Existing
+// sessions remain valid until revoked separately with RevokeAll.
+func (s *Service) AdminDeletePasskey(ctx context.Context, userID, passkeyID string) error {
+	if passkeyID == "" {
+		return ErrDenied
+	}
+	return s.adminDeletePasskeys(ctx, userID, passkeyID)
+}
+
+// AdminDeleteAllPasskeys removes all credentials for this account and relying
+// party in one transaction. The same precautions as AdminDeletePasskey apply.
+func (s *Service) AdminDeleteAllPasskeys(ctx context.Context, userID string) error {
+	return s.adminDeletePasskeys(ctx, userID, "")
+}
+
+func (s *Service) adminDeletePasskeys(ctx context.Context, userID, id string) error {
+	var deleted bool
+	err := s.adminPasskeys(ctx, userID, func(tx PasskeyTx) error {
+		if id != "" {
+			deleted = true
+			return tx.DeletePasskey(ctx, userID, s.passkeys.rpID, id)
+		}
+		keys, err := tx.ListPasskeys(ctx, userID, s.passkeys.rpID)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if err := tx.DeletePasskey(ctx, userID, s.passkeys.rpID, k.ID); err != nil {
+				return err
+			}
+			deleted = true
+		}
+		return nil
+	})
+	if err == nil && deleted {
+		s.emit(ctx, Event{Kind: EventPasskeyDeleted, Reason: ReasonAdmin, UserID: userID})
+	}
+	return err
+}
+
+func (s *Service) adminPasskeys(ctx context.Context, userID string, fn func(PasskeyTx) error) error {
+	if userID == "" {
+		return ErrDenied
+	}
+	return s.passkeyTx(ctx, func(tx PasskeyTx) error {
+		if _, err := tx.Get(ctx, Lookup{ID: userID}); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+// Purge clears expired links and sessions, plus expired ceremonies when
+// passkeys are enabled. Combined transactions also remove sessions for
+// deleted accounts and stale revisions.
 func (s *Service) Purge(ctx context.Context) error {
 	now := s.now()
 	if !s.combined {
@@ -228,6 +300,15 @@ func (s *Service) Purge(ctx context.Context) error {
 			}
 		} else {
 			purgeSessionsAfterTx = s.combined
+		}
+		if s.PasskeysEnabled() {
+			p, ok := tx.(PasskeyTx)
+			if !ok {
+				return ErrUnavailable
+			}
+			if err := p.PurgeCeremonies(ctx, now); err != nil {
+				return err
+			}
 		}
 		return tx.PurgeLinks(ctx, now)
 	})

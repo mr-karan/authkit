@@ -43,6 +43,23 @@ func ExampleService_AdmitOIDC() {
 	http.HandleFunc("GET /auth/callback", callback)
 }
 
+// Run from a trusted administrative command after authorizing the operator.
+func ExampleService_AdminDeleteAllPasskeys() {
+	var accounts *account.Service // from account.New with passkeys enabled
+	ctx := context.Background()
+	id, err := accounts.LookupID(ctx, "sam")
+	if err != nil {
+		return
+	}
+	if err := accounts.Disable(ctx, id); err != nil {
+		return
+	}
+	if err := accounts.AdminDeleteAllPasskeys(ctx, id); err != nil {
+		return // Leave the account disabled and retry cleanup.
+	}
+	// Verify account ownership and arrange recovery before enabling it.
+}
+
 // Protect guards an application's own form handler with the same origin
 // check as the account routes.
 func ExampleService_Protect() {

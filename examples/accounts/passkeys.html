@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Passkeys</title>
+<h1>Passkeys</h1>
+<p><a href="/">Accounts</a> · <a href="/auth/login">Password sign-in</a></p>
+<button id="login">Sign in with a passkey</button>
+<section id="manage" hidden>
+  <h2>Your passkeys</h2>
+  <form id="register">
+    <label>Passkey name <input required name="label" maxlength="64" placeholder="My phone"></label>
+    <button>Add passkey</button>
+  </form>
+  <ul id="keys"></ul>
+</section>
+<p role="status" id="message"></p>
+<script>
+const message = document.querySelector("#message");
+const manage = document.querySelector("#manage");
+const keys = document.querySelector("#keys");
+
+async function request(method, path = "", data) {
+  const res = await fetch("/auth/passkeys" + path, {
+    method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)
+  });
+  if (!res.ok) throw new Error(await res.text());
+  if (res.status !== 204) return res.json();
+}
+
+async function run(action) {
+  message.textContent = "";
+  try {
+    await action();
+  } catch (error) {
+    message.textContent = error.message;
+  }
+}
+
+async function list() {
+  const items = await request("GET");
+  keys.replaceChildren();
+  manage.hidden = false;
+  for (const {id, name} of items) {
+    const row = document.createElement("li");
+    const rename = document.createElement("button");
+    rename.textContent = "Rename";
+    rename.onclick = () => run(async () => {
+      const label = prompt("New passkey name", name);
+      if (!label) return;
+      await request("PATCH", "", {id, name: label});
+      await list();
+    });
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.onclick = () => run(async () => {
+      if (!confirm("Remove this passkey from your account?")) return;
+      await request("DELETE", "", {id});
+      await list();
+    });
+    row.append(name, " ", rename, " ", remove);
+    keys.append(row);
+  }
+}
+
+document.querySelector("#register").onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  run(async () => {
+    const name = form.elements.label.value.trim();
+    if (!name) throw new Error("Enter a passkey name.");
+    const options = await request("POST", "/register/begin", {});
+    const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey);
+    const credential = await navigator.credentials.create({publicKey});
+    await request("POST", "/register/finish", {name, credential: credential.toJSON()});
+    form.reset();
+    await list();
+  });
+};
+
+document.querySelector("#login").onclick = () => run(async () => {
+  const options = await request("POST", "/login/begin", {});
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey);
+  const credential = await navigator.credentials.get({publicKey});
+  await request("POST", "/login/finish", {credential: credential.toJSON()});
+  location.assign("/reports");
+});
+
+if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON ||
+    !window.PublicKeyCredential?.parseRequestOptionsFromJSON ||
+    !window.PublicKeyCredential?.prototype.toJSON) {
+  message.textContent = "Use a browser with WebAuthn JSON support.";
+  document.querySelector("#login").disabled = true;
+} else {
+  list().catch(() => {
+    message.textContent = "Sign in with a local account to manage passkeys.";
+  });
+}
+</script>

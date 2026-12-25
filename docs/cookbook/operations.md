@@ -4,7 +4,7 @@
 
 ## Before enabling login
 
-- **Choose the right schema.** The [SQLite](../../store/sqlite/migrations/account) and [PostgreSQL](../../store/postgres/migrations/account) account schemas assume one app, unique usernames, unique email addresses where present, one global role, and one login method per account. If those rules do not fit, implement `account.Store` or keep your own account store and use [the protocol packages](../integration.md). Authkit does not import existing users, password hashes, or active sessions.
+- **Choose the right schema.** The [SQLite](../../store/sqlite/migrations/account) and [PostgreSQL](../../store/postgres/migrations/account) account schemas assume one app, unique usernames, unique email addresses where present, one global role, and one local or OIDC identity per account with optional passkeys. If those rules do not fit, implement `account.Store` or keep your own account store and use [the protocol packages](../integration.md). Authkit does not import existing users, password hashes, or active sessions.
 - **Apply migrations in order.** See [apply migrations](#apply-migrations). Call `sqlite.AccountsReady(ctx, db)` or `postgres.AccountsReady(ctx, db)` at startup to refuse to serve with an old schema.
 - **Register the browser origin.** Use the canonical lowercase HTTPS origin without a default port, path, or trailing slash. An explicit port must be a decimal from 1 to 65535 with no leading zero. Serve built-in forms under `/auth/` on that host. Enforce the public host at your proxy. Give every app its own cookie name. With `Development: true`, local development permits HTTP on 127.0.0.1, localhost, or [::1], the same hosts as the OIDC loopback option.
 - **Keep browser headers.** The account handlers use Go's cross-origin protection and require one exact `Origin` on unsafe methods. A missing, null, or foreign origin is refused. Keep GET, HEAD, and OPTIONS free of application mutations. Keep the forms' `same-origin` referrer policy. The [Fetch standard](https://fetch.spec.whatwg.org/#append-a-request-origin-header) describes how a stricter no-referrer policy can drop the origin from a form POST.
@@ -66,10 +66,17 @@ Views, and triggers on other tables, that name `authkit_users` make the step fai
 
 The SQLite rebuild keeps only the columns authkit defines. Before it changes anything, the step also refuses a second run with `step 2 already applied`. It refuses a table to which your app added columns with `authkit_users has columns this step would drop`. Keep application data in your own tables, keyed by `authkit_users(id)`.
 
+Step 3 adds [passkeys](passkeys.md) and short-lived ceremonies. Apply [SQLite step 3](../../store/sqlite/migrations/account/0003_passkeys.sql) or [PostgreSQL step 3](../../store/postgres/migrations/account/0003_passkeys.sql) after step 2, even if passkeys will be disabled. Both create empty tables and indexes. SQLite adds a cleanup trigger for connections without foreign key enforcement. Existing accounts, sessions, links and OIDC attempts stay intact. Both readiness checks require the new tables.
+
+Deploy the schema before the code. Enable the feature only once all replicas agree on the origin, cookie name and policies. With passkeys enabled, new session cookies include the sign-in time covered by the stored digest. Previous cookies still authenticate but require a new sign-in to register a passkey. Earlier versions cannot read the timestamped cookies, so expect affected users to sign in again on rollback.
+
+During rollback, restore an alternate login method first, disable the passkey UI and keep the tables. Unfinished ceremonies can expire. Earlier servers cannot accept passkeys, and dropping the tables would require everyone to enroll again. Revoke sessions explicitly if you want to end existing access.
+
 ## Operating limits
 
 | Control | Built-in behavior |
 | --- | --- |
+| Passkeys | Each route uses its own client bucket with the form limits, by default 20 requests per minute. Each account can hold 20 keys per relying party. Enrollment requires a sign-in within ten minutes by default. Each store accepts up to 4,096 pending ceremonies across all clients. Limit starts at the edge to avoid exhausting that capacity. |
 | Password forms | Fixed one-minute windows. 20 submissions per form per client, and 10 login submissions per normalized username. Successful submissions count. Set `accounthttp.Config.Limits` to change them. |
 | Forgot password | 10 requests per client per minute. A throttled request gets the same public 202. The database enforces a five-minute cooldown per account across replicas. |
 | Client key | `RemoteAddr`, with IPv6 grouped by /64. The service ignores forwarding headers. Set `RateLimits.ClientKey` to a trusted proxy adapter if the Go server sees only the proxy address. |
@@ -79,7 +86,7 @@ The SQLite rebuild keeps only the columns authkit defines. Before it changes any
 | Password hashing | `MaxConcurrent` jobs per service, `GOMAXPROCS` clamped to 2 through 4 by default, and `MaxQueue` waiting callers, four times that by default. Work beyond the queue returns 503. Benchmark on your hardware. |
 | Reset requests | One `accounthttp` worker, 64 queued requests, and 20 seconds per request. Overflow reports `account.ErrUnavailable` to `accounthttp.Config.OnError`. |
 | Password change notices | Sent on the request goroutine after the change commits. A failure goes to `account.Config.OnError` and does not undo the change. |
-| Session cleanup | Call `accounts.Purge(ctx)` on a schedule, for example every 15 minutes. It clears expired link digests and expired sessions. With a combined store that implements `account.SessionTx`, it also removes sessions of deleted accounts and sessions with a stale revision. Expiry does not depend on cleanup. |
+| Session cleanup | Call `accounts.Purge(ctx)` on a schedule, for example every 15 minutes. It clears expired link digests and sessions. It clears expired ceremonies only when passkeys are enabled. With a combined store that implements `account.SessionTx`, it also removes sessions of deleted accounts and sessions with a stale revision. Expiry does not depend on cleanup. |
 
 Monitor 401, 403, 429, and 503 rates separately. Count `OnError` events without user or message data. Use `OnEvent` for an audit log and for sign-in metrics by `Kind`, `Method`, and `Reason`. The handler must return promptly and be safe to call concurrently. After HTTP shutdown, call `web.Shutdown(ctx)` to finish queued reset requests, or `web.Close()` to drop them, before you close the database. `account.Service` starts no goroutines and needs no shutdown. An unavailable mail relay must never let a password reset skip proof of mailbox access.
 
@@ -105,4 +112,4 @@ cd examples && go test -race ./...
 
 ## Limits of the built-in service
 
-The `account` service models one global role per account. Per-team, per-tenant, and multi-role permission models stay out of scope for `account`. So do public self-registration, MFA, passkeys, refresh tokens, bearer token issuance, and persistent mail retries. An application that needs per-team roles or its own database schema composes `login`, `loginhttp`, and a `store/*` attempt store directly. For stronger authentication, use a suitable upstream provider and configure its assurance policy.
+The `account` service models one global role per account. Per-team, per-tenant, and multi-role permission models stay out of scope for `account`. So do public self-registration, MFA, refresh tokens, bearer token issuance, and persistent mail retries. An application that needs per-team roles or its own database schema composes `login`, `loginhttp`, and a `store/*` attempt store directly. For stronger authentication, use a suitable upstream provider and configure its assurance policy.

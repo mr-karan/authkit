@@ -29,10 +29,8 @@ func AccountMigrations() []string { return slices.Clone(accountMigrations) }
 // AttemptMigrations returns a copy of the ordered pending login schema steps.
 func AttemptMigrations() []string { return slices.Clone(attemptMigrations) }
 
-// AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
-// have been applied to db so authkit_users (with step 2's oidc_groups column)
-// and authkit_sessions resolve via search_path to persistent regular or
-// partitioned tables.
+// AccountsReady checks for all account tables through step 3 and step 2's
+// oidc_groups column. Temporary tables do not satisfy the check.
 func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	if db == nil {
 		return false, errors.New("postgres: nil database")
@@ -47,10 +45,10 @@ func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 			  AND c.relpersistence <> 't'
 			  AND a.attname = 'oidc_groups'
 			  AND NOT a.attisdropped
-		) AND EXISTS (
-			SELECT 1
+		) AND 3 = (
+			SELECT COUNT(*)
 			FROM pg_class c
-			WHERE c.oid = to_regclass('authkit_sessions')
+			WHERE c.oid IN (to_regclass('authkit_sessions'),to_regclass('authkit_passkeys'),to_regclass('authkit_ceremonies'))
 			  AND c.relkind IN ('r', 'p')
 			  AND c.relpersistence <> 't'
 		)`).Scan(&ready)

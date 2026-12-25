@@ -132,13 +132,16 @@ func (s *Web) Handler(kind PageKind) (http.Handler, error) {
 
 // Routes serves the account pages and actions under Accounts.BasePath()
 // (default /auth/). Mount it at BasePath+"/" without stripping the prefix.
-// GET and POST logout always work. Passwords adds login and change. A Mailer
+// GET and POST logout always work. Passwords adds login and change. Passkeys adds the passkey JSON endpoints. A Mailer
 // adds forgot, invite, and reset. With a custom Render, GET login is served
 // even without Passwords, so one page can offer every sign-in method.
 func (s *Web) Routes() http.Handler {
 	mux := http.NewServeMux()
 	for kind, title := range s.forms {
 		mux.Handle(s.accounts.BasePath()+"/"+string(kind), s.formHandler(kind, title))
+	}
+	if s.accounts.PasskeysEnabled() {
+		s.mountPasskeys(mux)
 	}
 	return s.Protect(mux)
 }

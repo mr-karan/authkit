@@ -7,7 +7,7 @@
 
 **authkit adds browser sign-in to a Go web app.**
 
-Use OpenID Connect with your own users and sessions. Or add built-in accounts with password login, email invitations, password recovery, and role checks. Everything runs inside your process. Authkit never runs a hosted service, an OAuth server, or your migrations.
+Use OpenID Connect with your own users and sessions. Or add built-in accounts with password login, [passkeys](docs/cookbook/passkeys.md), email invitations, password recovery, and role checks. Everything runs inside your process. Authkit never runs a hosted service, an OAuth server, or your migrations.
 
 [Quickstart](#quickstart) · [Account cookbook](docs/cookbook) · [OIDC guide](docs/integration.md) · [Storage](docs/storage.md) · [Testing](docs/testing.md) · [CLI and API access](docs/cli.md)
 
@@ -19,7 +19,7 @@ Pick the packages you need. You can use OIDC without the account packages, or ac
 | --- | --- | --- |
 | Independent OIDC | [`login`](login), [`loginhttp`](loginhttp), and an attempt store from [`store`](store) | Verifies the provider callback and hands your code a verified `login.Identity`. Your app keeps its users, sessions, and permissions. |
 | Pluggable accounts | [`account`](account), [`accounthttp`](accounthttp), [`accountcli`](accountcli), [`accountmail`](accountmail), and an account store from [`store`](store) | Stores accounts and sessions, serves the sign-in and recovery forms, and checks role actions. Set passwords from your CLI, or add an SMTP relay for invitations and resets. |
-| Both login methods | All of the above | [Puts password and OIDC accounts in one store](docs/cookbook/README.md#password-and-oidc-on-one-account-store) with one session type and one set of permission checks. Your app decides who an OIDC identity may sign in as. Each account uses one login method. |
+| Password and OIDC | All of the above | [Puts password and OIDC accounts in one store](docs/cookbook/README.md#password-and-oidc-on-one-account-store) with one session type and one set of permission checks. Your app decides who an OIDC identity may sign in as. Either account type can also use passkeys if enabled. |
 
 `login` and `loginhttp` never import `account`, `accountmail`, SQL drivers, or session managers. `account` never imports `database/sql` or a SQL driver.
 
@@ -252,6 +252,10 @@ func Stop(ctx context.Context, srv *http.Server, web *accounthttp.Web, db *sql.D
 
 `web.Shutdown(ctx)` stops new reset requests and waits for queued mail. `web.Close()` cancels the work that is left. `Close` is safe to call after `Shutdown`.
 
+### Add passkeys
+
+Apply account migration 3 before upgrading. Set `Passkeys: &account.PasskeyConfig{DisplayName: "Reports"}` in the account configuration above. A signed-in local user can register a credential and then sign in without entering a username. The [passkey recipe](docs/cookbook/passkeys.md) covers browser calls, OIDC policy and recovery. Try the [accounts demo](examples/accounts) on localhost.
+
 ### Add OIDC to the same accounts
 
 Pass `accounts.AdmitOIDC(admit)` as the `signIn` argument to `Mount`. Your `admit` function decides whether a verified identity may sign in, under which username, and with which role. Authkit stores that decision and never assigns a role by itself.
@@ -289,8 +293,8 @@ The account service creates the account on the first sign-in. At each later sign
 | [`login`](login) | Provider configuration, the OIDC authorization code flow with PKCE, verified claims, and typed `*login.Failure` errors. |
 | [`loginhttp`](loginhttp) | `net/http` handlers, an optional start limiter, and direct `Begin` and `Finish` calls. |
 | [`logintest`](logintest) | A loopback TLS identity provider for integration tests, with PKCE, UserInfo, key rotation, and `Issuer.Identity`. |
-| [`account`](account) | Local and OIDC accounts, invitations, password resets, browser sessions, global roles, an Argon2id hasher, and audit events. It defines the `Store`, `AccountTx`, `SessionStore`, `SessionTx`, and `SessionAuthenticator` interfaces. |
-| [`accounthttp`](accounthttp) | Browser forms, routes, `Require` and `RequireLogin` guards, the invitation form, per-client and per-username limits, and the reset mail worker. |
+| [`account`](account) | Local and OIDC accounts, invitations, password resets, browser sessions, global roles, an Argon2id hasher, and audit events. It defines the `Store`, `AccountTx`, `PasskeyStore`, `PasskeyTx`, `SessionStore`, `SessionTx`, and `SessionAuthenticator` interfaces. |
+| [`accounthttp`](accounthttp) | Browser forms, passkey JSON endpoints, routes, `Require` and `RequireLogin` guards, the invitation form, per-client and per-username limits, and the reset mail worker. |
 | [`accountcli`](accountcli) | Account commands (`add`, `passwd`, `role`, `disable`, `list`, and more) to mount as a subcommand of your app. |
 | [`accountmail`](accountmail) | Plain-text account mail over mandatory TLS SMTP, configured with `accountmail.SMTPConfig`. |
 | [`ratelimit`](ratelimit) | The `Limiter` interface and a fixed-window `Memory` limiter built on the standard library. `ratelimit.NewMemory(cfg)` returns `(*Memory, error)`. Keys spread over 64 locked shards by a `hash/maphash` seed per limiter, so a client cannot aim keys at one shard. A key at its limit is never evicted early, so a flood of new keys cannot reset it. |
@@ -301,7 +305,7 @@ The account service creates the account on the first sign-in. At each later sign
 
 ## Dependencies
 
-The OIDC protocol code uses [go-oidc](https://github.com/coreos/go-oidc) and [x/oauth2](https://pkg.go.dev/golang.org/x/oauth2). `account` calls `golang.org/x/crypto/argon2` directly. `accountmail` uses `github.com/emersion/go-smtp` and `github.com/emersion/go-sasl`. `logintest` uses `github.com/go-jose/go-jose/v4` to sign test tokens.
+Passkey verification uses [go-webauthn](https://github.com/go-webauthn/webauthn). The OIDC protocol code uses [go-oidc](https://github.com/coreos/go-oidc) and [x/oauth2](https://pkg.go.dev/golang.org/x/oauth2). `account` calls `golang.org/x/crypto/argon2` directly. `accountmail` uses `github.com/emersion/go-smtp` and `github.com/emersion/go-sasl`. `logintest` uses `github.com/go-jose/go-jose/v4` to sign test tokens.
 
 The root [`go.mod`](go.mod) also lists `modernc.org/sqlite` and `github.com/jackc/pgx/v5`. Only the SQL store test suites import them. No library package imports a SQL driver, so your app picks its own.
 
@@ -312,7 +316,7 @@ The demos have their own [`examples/go.mod`](examples/go.mod), which points at t
 - **Browser sign-in for one app.** Authkit verifies OIDC callbacks. It can also manage local accounts, browser sessions, and global roles in one application database.
 - **Your app owns authorization.** Resource ownership, tenant membership, account linking, and last-admin safeguards belong in your app. For OIDC accounts, your app decides who is admitted and which role an email or group grants. See [protect a report after sign-in](docs/application-access.md).
 - **No OAuth server, bearer middleware, or RP-initiated logout.** Authkit never keeps or exposes upstream ID or access tokens. CLI and API tokens belong in your app, as [CLI and API access](docs/cli.md) describes. Front-channel, back-channel, and `id_token_hint` logout are out of scope. Your app ends its own session at sign-out.
-- **One global role per built-in account.** Per-team roles, multiple roles per account, public self-registration, MFA, passkeys, several external identities per account, and durable mail retries are out of scope for `account`. Apps that need any of them compose `login`, `loginhttp`, and an attempt store directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
+- **One global role per built-in account.** Per-team roles, multiple roles per account, public self-registration, MFA, several external identities per account, and durable mail retries are out of scope for `account`. Apps that need any of them compose `login`, `loginhttp`, and an attempt store directly. See [limits of the built-in service](docs/cookbook/operations.md#limits-of-the-built-in-service).
 
 ## Before deploying
 

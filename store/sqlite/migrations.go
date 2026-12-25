@@ -31,19 +31,18 @@ func AccountMigrations() []string { return slices.Clone(accountMigrations) }
 // AttemptMigrations returns a copy of the ordered pending login schema steps.
 func AttemptMigrations() []string { return slices.Clone(attemptMigrations) }
 
-// AccountsReady reports whether the current AccountMigrations (steps 1 and 2)
-// have been applied to db's main schema (authkit_users, authkit_sessions, and
-// step 2's oidc_groups column exist).
+// AccountsReady checks for all account tables through step 3 and step 2's
+// oidc_groups column. Temporary tables do not satisfy the check.
 func AccountsReady(ctx context.Context, db *sql.DB) (bool, error) {
 	if db == nil {
 		return false, errors.New("sqlite: nil database")
 	}
 	var tables int
 	if err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('authkit_users','authkit_sessions')`).Scan(&tables); err != nil {
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('authkit_users','authkit_sessions','authkit_passkeys','authkit_ceremonies')`).Scan(&tables); err != nil {
 		return false, err
 	}
-	if tables != 2 {
+	if tables != 4 {
 		return false, nil
 	}
 	var col int

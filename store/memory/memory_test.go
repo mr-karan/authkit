@@ -9,6 +9,11 @@ import (
 	"github.com/mr-karan/authkit/store/storetest"
 )
 
+func TestPasskeysConformance(t *testing.T) {
+	st := memory.NewAccounts()
+	storetest.TestPasskeys(t, st, st)
+}
+
 func TestAccountsConformance(t *testing.T) {
 	storetest.TestAccounts(t, func(t *testing.T) account.Store {
 		return memory.NewAccounts()

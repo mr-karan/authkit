@@ -18,6 +18,8 @@ type oidcKey struct{ issuer, subject string }
 // Accounts stores accounts and browser sessions under one lock.
 type Accounts struct {
 	sessionStore
+	keys       map[string]account.StoredPasskey
+	ceremonies map[string]account.Ceremony
 	users      map[string]*account.StoredUser
 	byUsername map[string]string
 	byEmail    map[string]string
@@ -29,11 +31,12 @@ type Accounts struct {
 func NewAccounts() *Accounts {
 	return &Accounts{
 		sessionStore: newSessionStore(),
-		users:        make(map[string]*account.StoredUser),
-		byUsername:   make(map[string]string),
-		byEmail:      make(map[string]string),
-		byOIDC:       make(map[oidcKey]string),
-		byLink:       make(map[string]string),
+		keys:         make(map[string]account.StoredPasskey), ceremonies: make(map[string]account.Ceremony),
+		users:      make(map[string]*account.StoredUser),
+		byUsername: make(map[string]string),
+		byEmail:    make(map[string]string),
+		byOIDC:     make(map[oidcKey]string),
+		byLink:     make(map[string]string),
 	}
 }
 
@@ -268,6 +271,16 @@ func (tx *accountTx) Delete(ctx context.Context, id string) error {
 	old := tx.a.users[id]
 	if old == nil {
 		return account.ErrNotFound
+	}
+	for _, k := range tx.a.keys {
+		if k.UserID == id {
+			tx.removeKey(k)
+		}
+	}
+	for _, c := range tx.a.ceremonies {
+		if c.UserID == id {
+			tx.removeCeremony(c)
+		}
 	}
 	tx.replace(old, nil)
 	return nil
